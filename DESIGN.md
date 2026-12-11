@@ -1,0 +1,63 @@
+# MeterFlow — Phase 1 Design
+
+MeterFlow is a small, multi-tenant FastAPI service that measures API calls and
+AI tokens, checks each tenant's monthly plan limits before a billable action,
+and reports usage cost. The first billable action is a dummy `POST /generate`;
+it simulates token usage and does not call an AI provider.
+
+## Plans and usage
+
+The core has exactly two usage types: `api_call` and `ai_token`. The Free plan
+allows 1,000 API calls and 100,000 AI tokens per UTC calendar month. The Pro
+plan allows 100,000 API calls and 10,000,000 AI tokens per month. Pro's 100x
+headroom makes it meaningfully larger for a capstone demo while keeping quotas
+finite and testable. Subscription prices are intentionally undecided; no
+provider or Stripe price is invented here.
+
+Before a billable action, the service checks `current month usage + requested
+quantity <= plan limit`. Reaching the limit exactly is allowed; the next
+positive request is rejected with HTTP 429. Missing or non-usable subscriptions
+are rejected with HTTP 402; suspended tenants receive HTTP 403. Usage months
+are UTC calendar months.
+
+## Data and request safety
+
+The core tables are `tenants`, `plans`, `subscriptions`, and `usage_events`.
+Supporting tables store hashed API keys, idempotency results, and Stripe
+webhook event IDs. Every usage event has exactly one tenant. Tenant identity
+comes from a verified bearer API key, never a request-body `tenant_id`.
+Tenant-scoped repository queries and PostgreSQL row-level security (RLS)
+prevent cross-tenant access.
+
+`POST /generate` requires an `Idempotency-Key`. A unique
+`(tenant_id, idempotency_key)` record reserves the logical request and stores
+its request hash and completed response. The transaction writes at most one
+`api_call` and one `ai_token` event for that request, protected by a second
+unique constraint on `(request_id, usage_type)`. Replays with the same body
+return the stored result; reuse with a different body returns 409. Quota checks,
+events, and the saved response commit together.
+
+The singular `MeterService.record(tenant, usage_type, quantity,
+idempotency_key)` operation records one type; `/generate` reserves the external
+key once and groups both event types in one transaction.
+
+## Cost and boundaries
+
+Each event stores its final cost as an integer number of micro-USD
+(`1,000,000 micro-USD = $1`), never floating point. Future pinned configuration
+will price uncached input, cached input at a lower rate, and output; cost is
+calculated as `(input - cached_input) * uncached_rate + cached_input *
+cached_rate + output * output_rate`. Reasoning tokens are included in output,
+not added a second time. API calls count toward quota but have no separate
+provider-cost charge in this core model. No provider pricing is assumed in
+this phase.
+
+The system is a layered FastAPI application backed by PostgreSQL and SQLAlchemy,
+with a background worker to retry and process verified Stripe webhooks. Stripe
+will be test-mode only; if account access is unavailable, local signed fixtures
+and a mock adapter are the documented fallback. See [architecture](docs/architecture.md),
+[API contract](docs/api-contract.md), [data model](docs/data-model.md), and
+[decisions](docs/decisions.md) for details.
+
+**Phase 1 is design only.** No billing engine, Stripe integration, API
+implementation, or database migrations are included.
