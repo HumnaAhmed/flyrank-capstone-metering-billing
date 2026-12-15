@@ -56,15 +56,16 @@ usage and records exactly one `api_call` event and one `ai_token` event.
         "reasoning": 0,
         "total": 30
       },
-      "cost_microusd": 0
+      "cost_microusd": null
     }
   }
   ```
 
-  Counts and cost above illustrate the response shape only; simulated token
-  counts and configured pricing are not prescribed by this example. The zero
-  cost is a placeholder, not a claim that AI usage is free. Cost is an integer.
-  An idempotent replay returns the original status and body.
+  Counts above illustrate the response shape only; simulated token counts and
+  configured pricing are not prescribed by this example. `cost_microusd` is
+  `null` while pricing is unconfigured; unknown cost is never represented as
+  zero. When known, cost is an integer. An idempotent replay returns the
+  original status and body.
 
 - Errors: `400` malformed `Idempotency-Key`; `401` missing or invalid key;
   `402` missing or non-usable subscription; `403` suspended tenant; `409` same
@@ -80,9 +81,27 @@ internal transaction failure is rolled back and is retryable.
 ## `GET /usage`
 
 Returns the authenticated tenant's current UTC calendar-month counters and
-subscription state. This read remains available for an authenticated tenant
-even if its subscription is inactive, so the client can see why billing is
-blocked.
+subscription state. When a tenant has a current subscription row — including an
+`active`, `trialing`, or other non-usable status — this read remains available
+so the client can inspect usage and subscription status. If the tenant has no
+current subscription row, the endpoint returns `402 Payment Required`:
+
+```json
+{
+  "error": {
+    "code": "payment_required",
+    "message": "A current subscription is required to report usage.",
+    "details": null
+  },
+  "request_id": "uuid"
+}
+```
+
+This `402` behaviour is an intentional Phase 2 decision. The original Phase 1
+contract described usage reads for inactive subscriptions differently; Phase 2
+keeps reads available whenever a current subscription row exists (whatever its
+status) and reserves `402` for the case where there is no current subscription
+row to report against. See `docs/decisions.md`.
 
 - Headers: `Authorization: Bearer <api_key>`.
 - Success `200 OK`:
@@ -98,17 +117,19 @@ blocked.
       "api_calls": { "used": 12, "limit": 1000, "remaining": 988 },
       "ai_tokens": { "used": 340, "limit": 100000, "remaining": 99660 }
     },
-    "cost": { "unit": "micro_usd", "total": 0 }
+    "cost": { "unit": "micro_usd", "total": null }
   }
   ```
 
-  `remaining` is `max(limit - used, 0)`. `total` is the integer sum of
-  AI-token event costs in micro-USD, not a floating-point dollar value; API
-  calls have no separate provider-cost charge in the core model. Example
+  `remaining` is `max(limit - used, 0)`. `total` is `null` if any AI-token
+  event in the current period has unknown cost; otherwise it is the integer
+  sum of AI-token event costs in micro-USD, not a floating-point dollar value.
+  API calls have no separate provider-cost charge in the core model. Example
   values are illustrative.
 
-- Errors: `401` missing or invalid key; `403` suspended tenant; `500`
-  unexpected server failure.
+- Errors: `401` missing or invalid key; `402` no current subscription row
+  (`payment_required`: `"A current subscription is required to report usage."`,
+  `details` is `null`); `403` suspended tenant; `500` unexpected server failure.
 
 ## `GET /plans`
 

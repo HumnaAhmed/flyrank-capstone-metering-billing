@@ -1,0 +1,174 @@
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import case, func, null, select, text, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
+
+from app.models import MeteringRequest, Plan, Subscription, UsageEvent
+
+
+class MeteringRepository:
+    def __init__(self, db: Session):
+        self.db = db
+
+    def flush(self) -> None:
+        self.db.flush()
+
+    def resolve_api_key(self, key_hash: str) -> Any:
+        return self.db.execute(
+            text("""
+                SELECT tenant_id, tenant_status, key_active
+                FROM resolve_meterflow_api_key(CAST(:key_hash AS CHAR(64)))
+            """),
+            {"key_hash": key_hash},
+        ).mappings().first()
+
+    def reserve_request(
+        self,
+        tenant_id: uuid.UUID,
+        idempotency_key: str,
+        request_hash: str,
+        now: datetime,
+    ) -> uuid.UUID | None:
+        statement = (
+            insert(MeteringRequest)
+            .values(
+                id=uuid.uuid4(),
+                tenant_id=tenant_id,
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
+                status="processing",
+                created_at=now,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[MeteringRequest.tenant_id, MeteringRequest.idempotency_key]
+            )
+            .returning(MeteringRequest.id)
+        )
+        return self.db.execute(statement).scalar_one_or_none()
+
+    def get_request(
+        self,
+        tenant_id: uuid.UUID,
+        idempotency_key: str,
+    ) -> MeteringRequest | None:
+        statement = select(MeteringRequest).where(
+            MeteringRequest.tenant_id == tenant_id,
+            MeteringRequest.idempotency_key == idempotency_key,
+        )
+        return self.db.execute(statement).scalar_one_or_none()
+
+    def lock_current_subscription(self, tenant_id: uuid.UUID) -> tuple[Subscription, Plan] | None:
+        statement = (
+            select(Subscription, Plan)
+            .join(Plan, Plan.id == Subscription.plan_id)
+            .where(Subscription.tenant_id == tenant_id, Subscription.ended_at.is_(None))
+            .with_for_update(of=Subscription)
+        )
+        row = self.db.execute(statement).first()
+        return None if row is None else (row[0], row[1])
+
+    def current_subscription(self, tenant_id: uuid.UUID) -> tuple[Subscription, Plan] | None:
+        statement = (
+            select(Subscription, Plan)
+            .join(Plan, Plan.id == Subscription.plan_id)
+            .where(Subscription.tenant_id == tenant_id, Subscription.ended_at.is_(None))
+        )
+        row = self.db.execute(statement).first()
+        return None if row is None else (row[0], row[1])
+
+    def usage_quantity(
+        self,
+        tenant_id: uuid.UUID,
+        usage_type: str,
+        period_start: datetime,
+        period_end: datetime,
+    ) -> int:
+        statement = select(func.coalesce(func.sum(UsageEvent.quantity), 0)).where(
+            UsageEvent.tenant_id == tenant_id,
+            UsageEvent.usage_type == usage_type,
+            UsageEvent.occurred_at >= period_start,
+            UsageEvent.occurred_at < period_end,
+        )
+        return int(self.db.execute(statement).scalar_one())
+
+    def usage_cost_total(
+        self,
+        tenant_id: uuid.UUID,
+        period_start: datetime,
+        period_end: datetime,
+    ) -> int | None:
+        unknown_cost_count = func.count().filter(UsageEvent.cost_microusd.is_(None))
+        known_cost_sum = func.coalesce(func.sum(UsageEvent.cost_microusd), 0)
+        statement = (
+            select(case((unknown_cost_count > 0, null()), else_=known_cost_sum))
+            .where(
+                UsageEvent.tenant_id == tenant_id,
+                UsageEvent.usage_type == "ai_token",
+                UsageEvent.occurred_at >= period_start,
+                UsageEvent.occurred_at < period_end,
+            )
+        )
+        value = self.db.execute(statement).scalar_one()
+        return None if value is None else int(value)
+
+    def add_usage_event(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        usage_type: str,
+        quantity: int,
+        token_breakdown: tuple[int | None, int | None, int | None, int | None],
+        now: datetime,
+    ) -> None:
+        self.db.add(
+            UsageEvent(
+                id=uuid.uuid4(),
+                tenant_id=tenant_id,
+                metering_request_id=request_id,
+                usage_type=usage_type,
+                quantity=quantity,
+                input_tokens=token_breakdown[0],
+                cached_input_tokens=token_breakdown[1],
+                output_tokens=token_breakdown[2],
+                reasoning_tokens=token_breakdown[3],
+                cost_microusd=0 if usage_type == "api_call" else None,
+                pricing_version=None,
+                occurred_at=now,
+                created_at=now,
+            )
+        )
+
+    def complete_request(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        response_status: int,
+        response_body: dict,
+        now: datetime,
+    ) -> None:
+        statement = (
+            update(MeteringRequest)
+            .where(
+                MeteringRequest.id == request_id,
+                MeteringRequest.tenant_id == tenant_id,
+            )
+            .values(
+                status="completed",
+                response_status=response_status,
+                response_body=response_body,
+                completed_at=now,
+            )
+        )
+        self.db.execute(statement)
+
+    def clear_tenant_context(self) -> None:
+        self.db.execute(text("SELECT clear_meterflow_tenant_context()"))
+
+    def active_plans(self) -> list[Plan]:
+        statement = select(Plan).where(Plan.active.is_(True)).order_by(Plan.code)
+        return list(self.db.execute(statement).scalars())

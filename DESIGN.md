@@ -27,7 +27,10 @@ Supporting tables store hashed API keys, idempotency results, and Stripe
 webhook event IDs. Every usage event has exactly one tenant. Tenant identity
 comes from a verified bearer API key, never a request-body `tenant_id`.
 Tenant-scoped repository queries and PostgreSQL row-level security (RLS)
-prevent cross-tenant access.
+prevent cross-tenant access. A fixed-search-path security-definer key resolver
+stores the authenticated tenant in a protected backend/transaction context;
+RLS policies read this context without trusting a caller-settable session
+variable.
 
 `POST /generate` requires an `Idempotency-Key`. A unique
 `(tenant_id, idempotency_key)` record reserves the logical request and stores
@@ -43,14 +46,15 @@ key once and groups both event types in one transaction.
 
 ## Cost and boundaries
 
-Each event stores its final cost as an integer number of micro-USD
-(`1,000,000 micro-USD = $1`), never floating point. Future pinned configuration
-will price uncached input, cached input at a lower rate, and output; cost is
-calculated as `(input - cached_input) * uncached_rate + cached_input *
-cached_rate + output * output_rate`. Reasoning tokens are included in output,
-not added a second time. API calls count toward quota but have no separate
-provider-cost charge in this core model. No provider pricing is assumed in
-this phase.
+Known event costs are stored as integer micro-USD (`1,000,000 micro-USD = $1`),
+never floating point. Until pinned pricing is configured, AI-token event costs
+and response cost totals are `null` (unknown), not zero. Future pinned
+configuration will price uncached input, cached input at a lower rate, and
+output; cost is calculated as `(input - cached_input) * uncached_rate +
+cached_input * cached_rate + output * output_rate`. Reasoning tokens are
+included in output, not added a second time. API calls count toward quota but
+have no separate provider-cost charge in this core model. No provider pricing
+is assumed in this phase.
 
 The system is a layered FastAPI application backed by PostgreSQL and SQLAlchemy,
 with a background worker to retry and process verified Stripe webhooks. Stripe
@@ -59,5 +63,8 @@ and a mock adapter are the documented fallback. See [architecture](docs/architec
 [API contract](docs/api-contract.md), [data model](docs/data-model.md), and
 [decisions](docs/decisions.md) for details.
 
-**Phase 1 is design only.** No billing engine, Stripe integration, API
-implementation, or database migrations are included.
+**Project status.** Phase 1 design is complete. Phase 2 core metering and
+billing logic is implemented (FastAPI API, PostgreSQL migrations, and
+quota/idempotency/RLS logic). Stripe integration and final AI pricing
+calculations remain deferred to later phases; no Stripe implementation is
+included.

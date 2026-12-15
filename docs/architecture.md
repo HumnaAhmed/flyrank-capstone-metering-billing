@@ -65,12 +65,14 @@ PostgreSQL stores the four core entities (`tenants`, `plans`, `subscriptions`,
 tables. UUIDs identify records; timestamps use `timestamptz`; usage quantities
 are integers; money is integer micro-USD. PostgreSQL RLS is enabled on
 tenant-owned tables. The API runtime role is not the table owner and does not
-have `BYPASSRLS`; each transaction sets a local tenant context after
-authentication. Because API-key verification must happen before that context
-exists, it uses a narrowly scoped `SECURITY DEFINER` database function with a
-fixed search path that returns only the matching key's tenant ID and
-active/revoked state; the API role cannot use it for general cross-tenant
-reads. Application predicates provide an additional isolation layer.
+have `BYPASSRLS`. API-key verification uses a narrowly scoped
+`SECURITY DEFINER` function with a fixed search path. For a valid active key,
+the function writes the tenant ID to a protected context table keyed by
+PostgreSQL backend PID and transaction ID. RLS policies read the context via a
+separate `SECURITY DEFINER` function; the API role cannot read, write, or forge
+context rows by setting a session variable. The context is cleared before a
+successful transaction commits and is rolled back on failure. Application
+predicates provide an additional isolation layer.
 
 ### Background job layer
 
@@ -122,6 +124,11 @@ the same tenant boundary in application and database layers. Public plans and
 verified Stripe event intake are not tenant data reads; webhook processing
 resolves the subscription to its tenant before applying tenant-scoped updates.
 Database constraints remain authoritative if application code has a bug.
+
+AI-token event cost is unknown (`NULL`) until valid pinned pricing
+configuration exists. Usage responses report a `null` cost total if any
+AI-token event in the period is unpriced; this avoids representing unknown
+cost as zero.
 
 Stripe is restricted to test mode. If credentials or an account are
 unavailable, later integration work must use a mock adapter and local signed

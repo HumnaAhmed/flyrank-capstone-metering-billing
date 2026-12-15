@@ -7,15 +7,28 @@
 | Usage period | UTC calendar month | Gives predictable reset boundaries and consistent aggregation. |
 | Quota boundary | Allow a request when `used + requested == limit`; reject when greater | Uses the requested `<=` rule without allowing an overage. |
 | Tenant identity | High-entropy bearer API key, stored as hash; tenant derived by authentication | A request body cannot choose another tenant. |
-| Defense in depth | Tenant-scoped repository queries plus PostgreSQL RLS | A missing application filter should not disclose another tenant's data. |
+| Defense in depth | Tenant-scoped repository queries plus PostgreSQL RLS backed by protected backend/transaction context | Application roles cannot forge context by setting a session GUC; a missing application filter remains tenant-scoped. |
 | Idempotency | `UNIQUE (tenant_id, idempotency_key)` on `metering_requests`, plus `UNIQUE (metering_request_id, usage_type)` on events | One logical operation per tenant/key while supporting the two distinct `/generate` usage events. |
 | Concurrent quota checks | Lock the tenant's current subscription row before summing and inserting | Serializes billable quota decisions for one tenant; unrelated tenants remain independent. |
 | Duplicate result | Persist request hash, response status, and response JSON in the same transaction as usage | Matching retries return the original result; a key reused with different input gets 409. |
-| Cost storage | Integer micro-USD (`BIGINT`; one million units per USD) | Retains sub-cent precision without floating-point storage. Pricing stays unconfigured until a verified Phase 4 source is selected. |
+| Cost storage | Nullable integer micro-USD (`BIGINT`; one million units per USD) until pinned pricing exists | Retains sub-cent precision without floating-point storage and keeps unknown cost distinct from zero. |
 | Token categories | `cached_input <= input`; `reasoning <= output`; total is input + output | Cached tokens are a cheaper subset of input; reasoning is already part of output and is never double-counted. |
 | Stripe | Test mode only; verify signatures; unique event ID; process/retry asynchronously | Avoids real payments and makes duplicate/out-of-order delivery manageable. |
 | Stripe account fallback | Mock adapter and local signed test fixtures | The project remains completable with free local tools; tests must not be presented as a live Stripe transaction. |
 | Deployment shape | One API, PostgreSQL, and a small background worker | Separates responsibilities without unnecessary microservices. |
+
+## Phase 2 deviation: `GET /usage` with no current subscription
+
+The original Phase 1 API contract described usage reads for inactive
+subscriptions differently. Phase 2 intentionally narrows this: `GET /usage`
+returns `200` whenever the tenant has any current subscription row (including
+a non-usable status such as `past_due`), so clients can still inspect usage
+and subscription state. Only when the tenant has **no** current subscription
+row does the endpoint return `402 Payment Required` with error code
+`payment_required` and message
+`"A current subscription is required to report usage."` (`details` is `null`).
+This documents the implemented behaviour rather than changing it silently; the
+endpoint behaviour was not altered to match the older wording.
 
 ## Explicit non-goals
 

@@ -71,7 +71,7 @@ non-usable states block billable actions with HTTP 402.
 | `cached_input_tokens` | `BIGINT` | Nullable; subset of input |
 | `output_tokens` | `BIGINT` | Nullable; includes reasoning |
 | `reasoning_tokens` | `BIGINT` | Nullable; subset of output |
-| `cost_microusd` | `BIGINT` | Not null, nonnegative integer |
+| `cost_microusd` | `BIGINT` | Nullable until pinned pricing exists; otherwise nonnegative integer |
 | `pricing_version` | `VARCHAR(80)` | Nullable until pinned pricing config exists |
 | `occurred_at` | `TIMESTAMPTZ` | Not null; UTC time used for monthly aggregation |
 | `created_at` | `TIMESTAMPTZ` | Not null; UTC insertion time |
@@ -85,16 +85,18 @@ columns are null. For `ai_token`, all breakdowns are non-null and nonnegative,
 `cached_input_tokens <= input_tokens`, `reasoning_tokens <= output_tokens`,
 and `quantity = input_tokens + output_tokens`. Thus cached input is a subset
 of input and reasoning is already inside output; neither is added to total a
-second time. `cost_microusd` stores the final integer cost for that event.
+second time. `cost_microusd` stores the final integer cost when it is known.
+AI-token usage may be recorded for quota metering before pricing is configured;
+its cost remains `NULL` until a valid pinned price is available. Never use a
+zero-cost fallback or record a placeholder as a cost.
 For AI-token events, future Phase 4 configuration pins integer rates in
 micro-USD per million tokens. Cost is computed with integer arithmetic:
 `round_half_up(((input - cached_input) * uncached_rate + cached_input *
 cached_rate + output * output_rate) / 1,000,000)`. The cached rate must be
 lower than the uncached-input rate. Reasoning is already part of `output`, so
-there is no separate reasoning charge. API-call events have zero direct
-provider cost; `/usage` cost is the sum of AI-token event costs. Do not record
-billable AI usage until valid pinned pricing configuration is available; never
-use a zero-cost fallback.
+there is no separate reasoning charge. API-call events have no direct
+provider-cost charge; `/usage` cost is the sum of known AI-token event costs
+and is unknown when any current-period AI-token event is unpriced.
 
 Index `(tenant_id, usage_type, occurred_at)` supports monthly quota and usage
 queries. Index `(tenant_id, occurred_at)` supports tenant usage history.
@@ -134,6 +136,17 @@ idempotent request but records two different usage types. The tenant/key
 uniqueness reserves exactly one logical request, while the event uniqueness
 allows one event of each type and prevents duplicate events on replay.
 
+### `meterflow_tenant_contexts` — protected transaction tenant context
+
+`backend_pid INTEGER NOT NULL`; `transaction_id XID8 NOT NULL`; `tenant_id
+UUID NOT NULL FK tenants`; primary key `(backend_pid, transaction_id)`.
+Application roles have no direct privileges on this table. A narrowly scoped
+`SECURITY DEFINER` API-key resolver inserts the context for the current
+backend/transaction after validating an active key. RLS policies read it via a
+separate fixed-search-path `SECURITY DEFINER` function. The context is cleared
+before a successful commit and rolled back with failed transactions, so a
+caller cannot select another tenant by setting a custom PostgreSQL GUC.
+
 ### `stripe_webhook_events` — supporting webhook deduplication/retries
 
 `id UUID PK`; `stripe_event_id VARCHAR(255) NOT NULL UNIQUE`;
@@ -158,15 +171,15 @@ deduplicable; the row is persisted only after signature verification.
 - Webhook events are global verified integration records, not client-readable
   tenant data.
 - Enable RLS for tenant-owned records. The API DB role is not the table owner
-  and lacks `BYPASSRLS`; authenticated transactions set a transaction-local
-  tenant ID. Policies compare each row's `tenant_id` (or tenant primary key)
-  with that context. Tenant-scoped repository predicates are required as a
-  second defense. Since the API key must be verified before tenant context is
-  known, verification uses a narrowly scoped database function returning only
-  the matching tenant ID and whether the key is active. The function uses a
-  fixed search path and is not a general cross-tenant read path. Database
-  owners/migration credentials are not used by the API process.
+  and lacks `BYPASSRLS`. RLS policies compare each row's `tenant_id` (or tenant
+  primary key) with the protected backend/transaction context established by
+  the API-key resolver. The application role has no direct access to context
+  rows and cannot forge a tenant by setting a custom GUC. Tenant-scoped
+  repository predicates remain required as a second defense. The resolver is
+  a narrowly scoped, fixed-search-path `SECURITY DEFINER` function; database
+  owner/migration credentials are not used by the API process.
 
-All money remains integer storage. API responses can include integer
-`cost_microusd`; rendering a decimal dollar string is presentation only and
-must not introduce float-based accounting.
+All known money remains integer storage. API responses expose `cost_microusd`
+as an integer when known and `null` when pricing has not yet been configured;
+rendering a decimal dollar string is presentation only and must not introduce
+float-based accounting.
