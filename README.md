@@ -1,8 +1,15 @@
 # MeterFlow
 
-Phase 2 is a tenant-aware FastAPI usage metering backend backed by PostgreSQL.
-It implements `POST /generate`, `GET /usage`, and `GET /plans`.
-No Stripe Checkout, webhooks, or final pricing calculations are included.
+A tenant-aware FastAPI usage metering and billing backend backed by PostgreSQL.
+It implements `POST /generate`, `GET /usage`, `GET /plans`,
+`POST /billing/checkout`, and `POST /webhooks/stripe`.
+Final AI pricing calculations are not included.
+
+**Stripe status.** The Stripe Python SDK is integrated, but it has only been
+exercised against a mock provider, a replaced SDK HTTP client, and locally
+signed events. No real Stripe account, Checkout page, or webhook delivery has
+been used or verified. FlyRank approved this because Stripe registration is
+unavailable in Pakistan.
 
 ## Prerequisites
 
@@ -23,6 +30,16 @@ Copy the template and replace every placeholder locally. Never commit `.env`.
 | `MIGRATION_DATABASE_URL` | Alembic only (`alembic/env.py`) | Connection as a database owner/migration role. Migrations create tables owned by this role, create/grant access for `meterflow_app`, and seed plans. The API never uses this credential at runtime. |
 | `METERFLOW_TEST_ADMIN_URL` | Integration tests only | Owner connection to the dedicated test database. |
 | `METERFLOW_TEST_APP_URL` | Integration tests only | `meterflow_app` connection to the **same** dedicated test database. |
+| `METERFLOW_TEST_BILLING_URL` | Phase 3 tests only | `meterflow_billing` connection to the same test database. Phase 3 tests are skipped without it. |
+| `BILLING_DATABASE_URL` | `app/billing/service.py` only | Connection as `meterflow_billing`. Any other role is refused. |
+| `STRIPE_PROVIDER` | Checkout | `mock` (offline) or `stripe` (SDK, test mode). |
+| `STRIPE_SECRET_KEY` | SDK adapter | `sk_test_` or `rk_test_` only; live keys are refused. |
+| `STRIPE_WEBHOOK_SECRET` | Webhook | Signing secret used to verify `Stripe-Signature`. |
+| `STRIPE_PRO_PRICE_ID` | Checkout and webhook | The only price that can grant Pro. |
+| `STRIPE_SUCCESS_URL`, `STRIPE_CANCEL_URL` | Checkout | Browser return URLs. Returning changes no plan. |
+
+All `STRIPE_*` settings and `BILLING_DATABASE_URL` are optional at startup.
+Billing endpoints answer `503` until they are configured.
 
 `.env.example` contains `replace-me` placeholders only. Replace them in your
 local `.env` or process environment; do not commit real passwords, connection
@@ -64,6 +81,17 @@ administration tooling (for example, as a PostgreSQL administrator, set a
 password for `meterflow_app` interactively; never paste a real password into
 this README, source control, or a committed script). Then update
 `DATABASE_URL` in `.env` so its password matches the provisioned password.
+
+3. `20261220_0003_stripe_billing` adds `stripe_checkout_sessions`,
+   `stripe_webhook_events`, and the `meterflow_billing` role (no password,
+   superuser, createdb, createrole, or `BYPASSRLS`). Existing policies and
+   `meterflow_app` grants are unchanged. It is forward-only.
+
+4. `20261220_0004_price_support` adds `subscriptions.price_supported`
+   (default true). It is forward-only.
+
+As with `meterflow_app`, set a password for `meterflow_billing` yourself after
+migrating, then put it in `BILLING_DATABASE_URL`.
 
 ## Seed data
 
@@ -161,6 +189,63 @@ py -m uvicorn app.main:app --reload
 `Authorization: Bearer <api_key>` from a provisioned tenant as described
 above; `/generate` also requires an `Idempotency-Key` header.
 
+## Billing
+
+1. `POST /billing/checkout` with `{"plan_code": "pro"}` and a bearer key
+   returns a session ID and URL. The plan does not change yet. With
+   `STRIPE_PROVIDER=mock` the URL is a non-working `.invalid` address.
+2. `POST /webhooks/stripe` verifies the signature over the raw body, then
+   applies `checkout.session.completed`, `customer.subscription.updated`, or
+   `customer.subscription.deleted`. A new event returns `202`, a duplicate
+   `200`.
+
+State rules (see `app/billing/service.py`):
+
+- The tenant comes from the stored Checkout Session, then from the bound Stripe
+  subscription ID. Event metadata is never read.
+- Subscription events that arrive before checkout completion are stored as
+  deferred, and replayed only if customer and Pro price match the binding.
+- Cancellation is final and returns the tenant to Free.
+- A subscription update without the configured `STRIPE_PRO_PRICE_ID` (another,
+  missing, or unknown price, or more than one item) removes Pro access at once.
+  `status` still shows what Stripe reported and the plan is not switched to
+  Free; `price_supported` becomes false, and `POST /generate` and `GET /usage`
+  return `402`. `POST /billing/checkout` returns `409`, so a second
+  subscription is not sold.
+- A newer update with the Pro price restores access, subject to the usual
+  status rules. Older updates cannot, and nothing restores a canceled
+  subscription.
+- A `402` already saved for a `/generate` idempotency key is replayed for that
+  key even after access returns; use a new key.
+- Older updates are ignored. Conflicting updates with the same timestamp are
+  resolved from the provider's current subscription; if that is unavailable the
+  delivery fails with `503` for Stripe to retry. The lookup is used only if it
+  names the same subscription and the customer bound by checkout. An unreadable
+  or mismatched response is never used: it cannot restore access, and an
+  unsupported price still blocks immediately. The mock provider holds no state,
+  so under `mock` such a conflict stays unresolved.
+
+## Request limits and deployment
+
+- **Webhook timestamps.** After the SDK verifies the signature, a signature
+  older than 300 seconds or more than 60 seconds in the future is refused
+  (`400`). The 60-second allowance for clock drift is this project's choice;
+  Stripe does not publish one.
+- **Checkout** is limited to 5 Checkout Session requests per tenant per hour,
+  counting failed provider calls; the sixth gets `429 rate_limited`. This
+  protects the provider calls and needs no shared state, because it is counted
+  in the database.
+- **Webhook** is not limited inside the application. A request without a valid
+  signature costs one HMAC check and no database work, the body is capped at
+  256 KiB, and a limit on the endpoint could delay real deliveries during a
+  burst. Apply limits at your reverse proxy or gateway instead: a generous
+  per-IP request rate, the same 256 KiB body cap, and optionally an allow-list
+  of Stripe's published webhook source IPs.
+- A replayed, validly signed delivery inside the 300-second window is absorbed
+  by event-ID deduplication.
+- `/generate`, `/usage`, and `/plans` have quota checks but no request-rate
+  limit; that was true before Phase 3.
+
 ## Integration tests
 
 The tests require PostgreSQL (not SQLite) and a **separate dedicated test
@@ -186,7 +271,8 @@ py -m alembic upgrade head
 
 $env:METERFLOW_TEST_ADMIN_URL = 'postgresql://<test-owner>@127.0.0.1:5432/meterflow_test'
 $env:METERFLOW_TEST_APP_URL = 'postgresql+psycopg://meterflow_app:<app-password>@127.0.0.1:5432/meterflow_test'
-py -m pytest tests/test_phase2.py -vv
+$env:METERFLOW_TEST_BILLING_URL = 'postgresql+psycopg://meterflow_billing:<billing-password>@127.0.0.1:5432/meterflow_test'
+py -m pytest -v
 ```
 
 Replace `<test-owner>` and `<app-password>` locally for your PostgreSQL setup
@@ -194,3 +280,28 @@ Replace `<test-owner>` and `<app-password>` locally for your PostgreSQL setup
 the filled-in values. The migration run creates/seeds the test database,
 including the Free/Pro plans and the `meterflow_app` role. Running pytest
 afterwards reuses that already-migrated test database.
+
+Phase 3 tests sign their events at run time with a randomly generated secret;
+no Stripe credentials are needed.
+
+## Known limitations
+
+- Nothing is verified against real Stripe. In particular, the event payload
+  shapes and the webhook endpoint's API version are unconfirmed.
+- Price support is decided when an event is processed. Changing
+  `STRIPE_PRO_PRICE_ID` does not re-evaluate existing subscriptions until their
+  next update.
+- The webhook endpoint has no in-application rate limit (see "Request limits
+  and deployment"), and `stripe_checkout_sessions` and `stripe_webhook_events`
+  have no retention policy.
+- The checkout limit is counted per tenant in the database, so concurrent
+  requests could exceed it by a small margin.
+- Delayed payment methods (`checkout.session.async_payment_succeeded`),
+  `invoice.*` events, refunds, and plan changes are not handled.
+- Events are processed inside the webhook request; there is no background
+  worker or retry queue of our own.
+- A deferred event that never matches a checkout stays stored.
+- If saving a created Session fails, a payment for it is not recognised
+  (`unknown_session`) and needs manual reconciliation.
+- One API process holds both database credentials; the separate role limits
+  what each query path can do, not what a fully compromised process can do.

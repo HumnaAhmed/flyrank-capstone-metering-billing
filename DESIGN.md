@@ -63,8 +63,8 @@ and a mock adapter are the documented fallback. See [architecture](docs/architec
 [API contract](docs/api-contract.md), [data model](docs/data-model.md), and
 [decisions](docs/decisions.md) for details.
 
-**Project status.** Phase 1 design is complete. Phase 2 core metering and
-billing logic is implemented (FastAPI API, PostgreSQL migrations, and
-quota/idempotency/RLS logic). Stripe integration and final AI pricing
-calculations remain deferred to later phases; no Stripe implementation is
-included.
+**Project status.** Phase 1 design and Phase 2 core metering are implemented.
+Phase 3 adds Stripe Checkout creation and signed webhook synchronisation,
+verified only with a mock provider and locally signed events, not against real
+Stripe. Webhooks are processed synchronously; the background worker described
+above was not built. Final AI pricing calculations remain deferred.

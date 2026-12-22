@@ -68,6 +68,11 @@ class MeteringRepository:
             .with_for_update(of=Subscription)
         )
         row = self.db.execute(statement).first()
+        if row is None:
+            # A billing webhook may have ended the locked row and inserted its
+            # replacement while this statement waited. PostgreSQL then skips the
+            # old row and cannot see the new one; a fresh statement can.
+            row = self.db.execute(statement).first()
         return None if row is None else (row[0], row[1])
 
     def current_subscription(self, tenant_id: uuid.UUID) -> tuple[Subscription, Plan] | None:

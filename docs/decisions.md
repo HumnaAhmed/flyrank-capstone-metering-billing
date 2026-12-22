@@ -43,3 +43,14 @@ Stripe test credentials and webhook secrets must be supplied through local
 environment configuration or a secret manager in a later phase; they must
 never be committed to Git. If Stripe account access is blocked, use the
 documented mock/test-fixture path rather than claiming live integration.
+
+## Phase 3 decisions
+
+| Decision | Choice | Reason |
+|---|---|---|
+| Subscription writes | Separate `meterflow_billing` role | The API role gains no way to change plans. |
+| Webhook processing | Synchronous, one transaction | Stripe already retries; replaces the Phase 1 worker. |
+| Cancellation | Final; end the Pro row and create a Free row | Keeps history and leaves the tenant usable. |
+| Ordering | Event time; same-time conflicts read provider state | No status is assumed to be safer than another. |
+| Early events | Store as deferred; validate on replay | Metadata alone never selects a tenant. |
+| Unsupported price | Deny with 402; keep Stripe status and plan row | Fails closed without inventing a status or granting Free. |

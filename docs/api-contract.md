@@ -127,7 +127,11 @@ row to report against. See `docs/decisions.md`.
   API calls have no separate provider-cost charge in the core model. Example
   values are illustrative.
 
-- Errors: `401` missing or invalid key; `402` no current subscription row
+- A current subscription whose price is not the configured Pro price
+  (`price_supported = false`) also returns `402 payment_required`, here and on
+  `POST /generate`.
+
+- Errors: `401` missing or invalid key; `402` unsupported price, or no current subscription row
   (`payment_required`: `"A current subscription is required to report usage."`,
   `details` is `null`); `403` suspended tenant; `500` unexpected server failure.
 
@@ -163,65 +167,41 @@ and does not expose Stripe secrets or imply a subscription price.
 
 ## `POST /billing/checkout`
 
-Creates a Stripe Checkout session to upgrade an eligible tenant from Free to
-Pro. Test mode only; Stripe price IDs are configured in a later phase and are
-not accepted from the client.
+Creates a Checkout Session to upgrade a Free tenant to Pro. Test mode or mock
+only. The price is server configuration and is not accepted from the client.
 
-- Headers: `Authorization: Bearer <api_key>`. This endpoint is not a billable
-  usage request, so the MeterFlow `Idempotency-Key` contract for `/generate`
-  does not apply.
-- Request:
-
-  ```json
-  { "plan_code": "pro" }
-  ```
-
+- Headers: `Authorization: Bearer <api_key>`. No `Idempotency-Key`.
+- Request: `{ "plan_code": "pro" }`. Any other field is rejected.
 - Success `200 OK`:
 
   ```json
   {
     "checkout_session_id": "cs_test_example",
     "checkout_url": "https://checkout.stripe.com/...",
-    "expires_at": "2026-12-11T22:00:00Z"
+    "expires_at": "2026-12-20T22:00:00Z"
   }
   ```
 
-- Errors: `400` unsupported plan; `401` missing or invalid key; `402`
-  non-usable subscription/payment restriction; `403` suspended tenant; `409`
-  tenant already has Pro or another conflicting subscription state;
-  `503` test-mode Stripe unavailable; `500` unexpected server failure.
+- Errors: `400 unsupported_plan`; `401`; `402 payment_required`; `403`; `409
+  already_subscribed` or `checkout_pending`; `422` extra or missing fields;
+  `429 rate_limited` (more than 5 requests per tenant per hour);
+  `503 billing_unavailable`.
 
 ## `POST /webhooks/stripe`
 
-Accepts Stripe subscription lifecycle events. Verify the signature against the
-raw body using a test-mode webhook secret before parsing or persisting. Required
-events: `checkout.session.completed`, `customer.subscription.updated`, and
-`customer.subscription.deleted`.
-
-- Headers: `Stripe-Signature: <Stripe signature>`. No tenant bearer key.
-- Request: raw Stripe event JSON; the event ID, event type, and relevant
-  subscription/customer identifiers are persisted for deduplication and
-  processing.
-- Success: `202 Accepted` when a new verified event is durably queued; `200 OK`
-  for an already-recorded duplicate event.
-
-  New event response:
-
-  ```json
-  { "received": true, "duplicate": false }
-  ```
-
-  Duplicate response:
-
-  ```json
-  { "received": true, "duplicate": true }
-  ```
-
-- Errors: `400` invalid signature or malformed event; `500` persistence failure
-  (Stripe should retry).
-
-Webhook processing synchronizes local subscription state idempotently. Event
-IDs are unique in storage; retries are handled by the background worker.
+- Headers: `Stripe-Signature`. No tenant bearer key.
+- Body: raw event JSON, at most 256 KiB. The signature is verified with the
+  Stripe SDK (300-second tolerance) before any database work. A signature
+  dated more than 60 seconds ahead of the server clock is also refused.
+- Handled: `checkout.session.completed`, `customer.subscription.updated`,
+  `customer.subscription.deleted`. Other types are recorded and ignored.
+- Success: `202 { "received": true, "duplicate": false }` for a new event,
+  already processed or deferred when returned; `200` with `"duplicate": true`
+  for a repeat. Ignored events also return `202`.
+- Errors: `400 invalid_signature` or `malformed_event` (includes live-mode
+  events); `413 payload_too_large`; `503 billing_unavailable` (unconfigured, or
+  events that cannot yet be ordered); `500` persistence failure. Nothing is
+  recorded on an error, so redelivery is safe.
 
 ## Shared status semantics
 

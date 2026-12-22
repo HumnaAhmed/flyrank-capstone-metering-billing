@@ -145,3 +145,171 @@ Read-only PostgreSQL checks on the migrated test database verified:
   - `.env` is not present, is untracked, and is ignored
     (`.gitignore:1:.env`).
   - No files were staged, committed, or pushed during this cleanup.
+
+## Phase 3 verification (2026-12-20)
+
+Environment: Windows 11, Python 3.14.0, PostgreSQL 18 (disposable local
+clusters, trust authentication), `stripe==17.2.0` (pinned API version
+`2026-12-16.endive`). PyPI listed 17.2.0 as the newest release, declaring
+Python 3.9+. Only Python 3.14 was tested.
+
+**These results do not show that real Stripe Checkout or real webhook delivery
+works.** The provider is a mock, the SDK adapter tests replace the HTTP client,
+and events are signed locally.
+
+Baseline before any change:
+
+```text
+python -m pytest tests/test_phase2.py -v
+16 passed, 2 warnings in 6.71s
+```
+
+Final run on a brand-new cluster, database `meterflow_fresh_test`, with
+`MIGRATION_DATABASE_URL`, `METERFLOW_TEST_ADMIN_URL`, `METERFLOW_TEST_APP_URL`
+and `METERFLOW_TEST_BILLING_URL` pointing at it:
+
+```text
+python -m alembic upgrade head      # exit 0, revision 20261220_0003
+python -m pytest -v                 # 92 passed, 2 warnings in 56.76s
+```
+
+92 = 16 Phase 2 tests (unchanged) + 76 Phase 3 test cases. The two warnings are
+the same dependency deprecations seen in Phase 2.
+
+Role check on that cluster:
+
+| Role | superuser / bypassrls / createrole / createdb | Table privileges |
+|---|---|---|
+| `meterflow_app` | all false | unchanged: SELECT plans, subscriptions; SELECT/INSERT metering_requests, usage_events; UPDATE `subscriptions.updated_at` |
+| `meterflow_billing` | all false (also NOINHERIT) | SELECT plans; SELECT/INSERT subscriptions and the two Stripe tables; column-limited UPDATE |
+
+Neither role has a password set by the migrations. Permission denials for both
+roles are asserted in `tests/test_phase3.py`.
+
+Lock-retry check: with the retry in `lock_current_subscription` temporarily
+removed, `test_generate_waiting_on_a_cancelled_row_uses_the_replacement` failed
+(`402 == 200`); with it restored, it passed.
+
+## Unsupported-price rule verification (2026-12-20)
+
+Same environment and caveats as above: mock provider and locally signed events,
+not real Stripe.
+
+Behaviour verified: an update for a bound subscription without the configured
+Pro price (another price, no price, null price ID, no items, two items) keeps
+Stripe's status and the Pro plan row, sets `price_supported = false`, and makes
+`/generate` and `/usage` return `402`. A newer Pro-price update restores access;
+older ones do not; no event reactivates a canceled subscription.
+
+Run on a brand-new cluster, one fresh database per part, each migrated from
+empty to `20261220_0004`. The three parts ran at the same time:
+
+```text
+python -m alembic upgrade head                      # exit 0, each database
+python -m pytest tests/test_phase2.py -v            # 16 passed
+python -m pytest tests/test_phase3.py -v -k "price or role or adapter or same_second"
+                                                    # 46 passed, 45 deselected
+python -m pytest tests/test_phase3.py -v -k "not (price or role or adapter or same_second)"
+                                                    # 45 passed, 46 deselected
+```
+
+Total: **107 passed, 0 failed** (16 Phase 2, 91 Phase 3).
+
+An earlier single-process run of the whole suite gave 106 passed, 1 failed: the
+new deferred-replay test expected no reason code, while the code records
+`unsupported_price`. Only that assertion was changed before the run above. The
+single-process run of the final code is recorded in the next section.
+
+Of the earlier 92 cases, 88 are unchanged. Four parametrized cases that expected
+a mismatched price to be ignored, or checked the customer alongside it, were
+replaced by two customer-mismatch tests and the new price tests. One
+application-role denial case and 16 price cases were added.
+
+## Phase 3 final verification (2026-12-20)
+
+**Current result: 110 passed, 0 failed** (16 Phase 2, 94 Phase 3), in one
+process. Earlier counts above are history. Real Stripe Checkout and real
+webhook delivery were **not** tested.
+
+Fresh PostgreSQL 18 cluster, empty database (0 tables), with
+`MIGRATION_DATABASE_URL`, `METERFLOW_TEST_ADMIN_URL`, `METERFLOW_TEST_APP_URL`
+and `METERFLOW_TEST_BILLING_URL` pointing at it:
+
+```text
+python -m alembic upgrade head      # exit 0, revision 20261220_0004
+python -m pytest -v
+collected 110 items
+110 passed, 2 warnings in 79.07s (0:01:19)
+```
+
+The first single-process run of this review, before the changes below, gave
+`107 passed, 2 warnings in 75.24s`.
+
+Review findings, fixed:
+
+- An unsupported price with an unrecognised status blocked access but did not
+  advance event ordering, so an older Pro update could lift the block. The two
+  new tests for this failed before the fix and passed after it.
+- `.env.example` set `STRIPE_WEBHOOK_SECRET` to a public placeholder that the
+  app would accept. It is now empty, so the webhook returns `503` until set.
+- A replaced test no longer covered a wrong customer with the correct Pro
+  price. It now runs with both prices.
+
+Replaced tests: customer rejection is still asserted for direct and deferred
+events. The two cases that expected another price to be ignored now expect it
+to block, following the unsupported-price rule; an early event with another
+price is now replayed after customer and binding checks, and can only restrict.
+
+Secret check: no key-shaped Stripe secrets or private keys in tracked or new
+files or in Git history; `.env` is absent and ignored; connection strings in
+tracked files use placeholders.
+
+## Phase 3 hardening verification (2026-12-22)
+
+**Current result: 135 passed, 0 failed** (16 Phase 2, 119 Phase 3), in one
+process. Earlier counts above are history. Real Stripe Checkout and real
+webhook delivery were **not** tested.
+
+Fresh PostgreSQL 18 cluster, empty database (0 tables):
+
+```text
+python -m alembic upgrade head      # exit 0, revision 20261220_0004
+python -m pytest -v
+collected 135 items
+135 passed, 2 warnings in 119.15s (0:01:59)
+```
+
+Changes verified by the 25 new tests (110 + 25 = 135):
+
+- Future signature timestamps: +30 s accepted; +120 s, +1 hour and +10^9 s
+  rejected with `400` and nothing stored; the 60 s boundary is exact; a wrong
+  secret is still rejected by the SDK check.
+- Same-timestamp lookups: a response with the wrong customer, wrong
+  subscription ID, missing status, malformed items, or no object returns `503`
+  when it would restore or change access (nothing stored, block stays), and
+  cannot stop an unsupported price from blocking. A live-mode lookup is refused
+  by the adapter.
+- Checkout limit: 5 per tenant per hour, `429` on the sixth, other tenants
+  unaffected, failed provider calls counted, window expires; webhook delivery
+  is not limited.
+
+One existing test changed: a wrong-customer lookup used to be ignored; it now
+returns `503` and changes nothing.
+
+Mutation check: with the timestamp check, the lookup identity check, and the
+checkout limit each disabled, 12 of the new tests failed; the files were then
+restored unchanged and the full run above was made on them.
+
+## Post-documentation rerun (2026-12-22)
+
+After the documentation was finalised, the suite was run once more on a new
+empty PostgreSQL 18 cluster, with no code changes in between:
+
+```text
+python -m alembic upgrade head      # exit 0
+python -m alembic current           # 20261220_0004 (head)
+python -m pytest -v                 # 135 passed, 2 warnings in 104.08s (0:01:44)
+```
+
+This is the latest result and matches the count above (16 Phase 2, 119
+Phase 3); only the run time differs. As before, real Stripe was not tested.

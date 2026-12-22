@@ -2,26 +2,36 @@ import logging
 import uuid
 
 from fastapi import Depends, FastAPI, Header, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.billing.mock_provider import MockBillingProvider
+from app.billing.provider import BillingProvider
+from app.billing.service import CheckoutService, WebhookService
+from app.billing.stripe_provider import StripeBillingProvider
+from app.billing.webhooks import InvalidSignature, MalformedEvent, verify_and_parse
+from app.config import settings
 from app.db import get_db
 from app.repositories import MeteringRepository
-from app.schemas import GenerateRequest
+from app.schemas import CheckoutRequest, GenerateRequest
 from app.services import (
     AuthenticationService,
     DomainResult,
     MeteringService,
     PlanService,
+    SubscriptionService,
     UsageService,
     error_result,
 )
 
 logger = logging.getLogger("meterflow.api")
 
-app = FastAPI(title="MeterFlow", version="0.2.0")
+MAX_WEBHOOK_BYTES = 256 * 1024
+
+app = FastAPI(title="MeterFlow", version="0.3.0")
 
 
 def _get_request_id(request: Request) -> str:
@@ -109,3 +119,80 @@ async def get_usage(auth: tuple[Session, uuid.UUID] = Depends(authenticate)):
 @app.get("/plans")
 async def get_plans(db: Session = Depends(get_db)):
     return PlanService(db).active_plans()
+
+
+def get_billing_provider() -> BillingProvider | None:
+    """The configured provider, or None when billing is not set up."""
+    if settings.stripe_provider == "mock":
+        return MockBillingProvider()
+    key = settings.stripe_secret_key
+    if settings.stripe_provider == "stripe" and key:
+        try:
+            return StripeBillingProvider(key.get_secret_value())
+        except ValueError:
+            logger.error("STRIPE_SECRET_KEY is not a test-mode key; billing is disabled.")
+    return None
+
+
+def _billing_unavailable() -> DomainResult:
+    return DomainResult(503, "billing_unavailable", "Billing is not configured.")
+
+
+@app.post("/billing/checkout")
+def post_checkout(
+    payload: CheckoutRequest,
+    auth: tuple[Session, uuid.UUID] = Depends(authenticate),
+    provider: BillingProvider | None = Depends(get_billing_provider),
+):
+    db, tenant_id = auth
+    if payload.plan_code != "pro":
+        raise DomainResult(400, "unsupported_plan", "Only the pro plan can be purchased.")
+    # Eligibility is read as meterflow_app, under the tenant's RLS context.
+    SubscriptionService(db).require_upgradeable(tenant_id)
+    price_id = settings.stripe_pro_price_id
+    success_url, cancel_url = settings.stripe_success_url, settings.stripe_cancel_url
+    if provider is None or not (price_id and success_url and cancel_url):
+        raise _billing_unavailable()
+    session = CheckoutService(provider).create(tenant_id, price_id, success_url, cancel_url)
+    return {
+        "checkout_session_id": session.id,
+        "checkout_url": session.url,
+        "expires_at": session.expires_at.isoformat().replace("+00:00", "Z"),
+    }
+
+
+async def _read_webhook_body(request: Request) -> bytes:
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_WEBHOOK_BYTES:
+            raise DomainResult(413, "payload_too_large", "The webhook body is too large.")
+    return bytes(body)
+
+
+def _process_webhook(body: bytes, signature: str | None, provider: BillingProvider | None) -> bool:
+    secret, price_id = settings.stripe_webhook_secret, settings.stripe_pro_price_id
+    if not (secret and secret.get_secret_value().strip() and price_id):
+        raise _billing_unavailable()
+    # Verify before opening any database connection.
+    try:
+        event = verify_and_parse(body, signature, secret.get_secret_value())
+    except InvalidSignature:
+        raise DomainResult(400, "invalid_signature", "The webhook signature is invalid.")
+    except MalformedEvent:
+        raise DomainResult(400, "malformed_event", "The webhook event is not acceptable.")
+    return WebhookService(provider, price_id).handle(event)
+
+
+@app.post("/webhooks/stripe")
+async def post_stripe_webhook(
+    request: Request,
+    stripe_signature: str | None = Header(default=None, alias="Stripe-Signature"),
+    provider: BillingProvider | None = Depends(get_billing_provider),
+):
+    body = await _read_webhook_body(request)
+    duplicate = await run_in_threadpool(_process_webhook, body, stripe_signature, provider)
+    return JSONResponse(
+        status_code=200 if duplicate else 202,
+        content={"received": True, "duplicate": duplicate},
+    )
