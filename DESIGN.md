@@ -47,14 +47,16 @@ key once and groups both event types in one transaction.
 ## Cost and boundaries
 
 Known event costs are stored as integer micro-USD (`1,000,000 micro-USD = $1`),
-never floating point. Until pinned pricing is configured, AI-token event costs
-and response cost totals are `null` (unknown), not zero. Future pinned
-configuration will price uncached input, cached input at a lower rate, and
-output; cost is calculated as `(input - cached_input) * uncached_rate +
-cached_input * cached_rate + output * output_rate`. Reasoning tokens are
+never floating point. Phase 4 prices AI-token events with integer rates pinned
+in `app/config.py` (Claude Sonnet 5.5 list prices, version
+`anthropic-sonnet-5-5-2026-12-22`: input 2,000,000, cached input 100,000,
+output 10,000,000 micro-USD per million tokens). Cost is
+`round_half_up(((input - cached_input) * input_rate + cached_input *
+cached_rate + output * output_rate) / 1,000,000)`. Reasoning tokens are
 included in output, not added a second time. API calls count toward quota but
-have no separate provider-cost charge in this core model. No provider pricing
-is assumed in this phase.
+cost 0, because no separate API-call price was specified. Events recorded before
+pricing existed keep an unknown (`null`) cost and are never repriced; a total
+that includes one is `null`, not zero. No AI provider is called.
 
 The system is a layered FastAPI application backed by PostgreSQL and SQLAlchemy,
 with a background worker to retry and process verified Stripe webhooks. Stripe
@@ -67,4 +69,4 @@ and a mock adapter are the documented fallback. See [architecture](docs/architec
 Phase 3 adds Stripe Checkout creation and signed webhook synchronisation,
 verified only with a mock provider and locally signed events, not against real
 Stripe. Webhooks are processed synchronously; the background worker described
-above was not built. Final AI pricing calculations remain deferred.
+above was not built. Phase 4 adds pinned-rate cost calculation and monthly cost totals in `/usage`.

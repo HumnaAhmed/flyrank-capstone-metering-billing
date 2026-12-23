@@ -56,16 +56,17 @@ usage and records exactly one `api_call` event and one `ai_token` event.
         "reasoning": 0,
         "total": 30
       },
-      "cost_microusd": null
+      "cost_microusd": 204
     }
   }
   ```
 
-  Counts above illustrate the response shape only; simulated token counts and
-  configured pricing are not prescribed by this example. `cost_microusd` is
-  `null` while pricing is unconfigured; unknown cost is never represented as
-  zero. When known, cost is an integer. An idempotent replay returns the
-  original status and body.
+  The simulated counts are fixed at 12 input, 0 cached, 18 output and 0
+  reasoning tokens. `cost_microusd` is the integer micro-USD cost at the pinned
+  rates (`12 x 2,000,000 + 18 x 10,000,000`, divided by 1,000,000, is 204); it
+  is never a float and never `null` for a new request. An idempotent replay
+  returns the original status and body, so a response saved before Phase 4
+  still shows `null`.
 
 - Errors: `400` malformed `Idempotency-Key`; `401` missing or invalid key;
   `402` missing or non-usable subscription; `403` suspended tenant; `409` same
@@ -115,17 +116,33 @@ row to report against. See `docs/decisions.md`.
     "subscription": { "plan": "free", "status": "active" },
     "usage": {
       "api_calls": { "used": 12, "limit": 1000, "remaining": 988 },
-      "ai_tokens": { "used": 340, "limit": 100000, "remaining": 99660 }
+      "ai_tokens": {
+        "used": 340,
+        "limit": 100000,
+        "remaining": 99660,
+        "breakdown": { "input": 136, "cached_input": 0, "output": 204, "reasoning": 0 }
+      }
     },
-    "cost": { "unit": "micro_usd", "total": null }
+    "cost": {
+      "unit": "micro_usd",
+      "total": 2448,
+      "known_total": 2448,
+      "priced_events": 12,
+      "unpriced_events": 0,
+      "pricing_versions": ["anthropic-sonnet-5-5-2026-12-22"]
+    }
   }
   ```
 
-  `remaining` is `max(limit - used, 0)`. `total` is `null` if any AI-token
-  event in the current period has unknown cost; otherwise it is the integer
-  sum of AI-token event costs in micro-USD, not a floating-point dollar value.
-  API calls have no separate provider-cost charge in the core model. Example
-  values are illustrative.
+  `remaining` is `max(limit - used, 0)`. `breakdown.input` includes cached
+  tokens and `breakdown.output` includes reasoning tokens; they are summed over
+  the period's AI-token events. `known_total` is the integer sum of priced
+  AI-token event costs in micro-USD. `total` equals `known_total`, except that
+  it is `null` when `unpriced_events > 0` (an event with unknown cost), so
+  unknown cost is never shown as zero. A period with no events has `total` 0.
+  `pricing_versions` lists the distinct versions used. API calls cost 0 and are
+  not counted in `priced_events`. Example values are illustrative; all numbers
+  are integers.
 
 - A current subscription whose price is not the configured Pro price
   (`price_supported = false`) also returns `402 payment_required`, here and on

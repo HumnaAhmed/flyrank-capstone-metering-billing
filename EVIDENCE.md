@@ -313,3 +313,59 @@ python -m pytest -v                 # 135 passed, 2 warnings in 104.08s (0:01:44
 
 This is the latest result and matches the count above (16 Phase 2, 119
 Phase 3); only the run time differs. As before, real Stripe was not tested.
+
+## Phase 4 - cost calculation (2026-12-22)
+
+**Current result: 191 passed, 0 failed**, in one process: 16 Phase 2, 119
+Phase 3, 36 pricing unit tests (`tests/test_pricing.py`, parametrised cases
+counted) and 20 PostgreSQL integration tests (`tests/test_phase4.py`). Earlier
+counts above are history. No AI provider and no Stripe account was used.
+
+Baseline before any change: `135 passed in 112.25s` on a fresh cluster.
+
+Fresh PostgreSQL 18 cluster, empty database (0 tables):
+
+```text
+python -m alembic upgrade head      # exit 0
+python -m alembic current           # 20261220_0004 (head)  - no Phase 4 migration
+python -m pytest -v                 # collected 191; 191 passed, 2 warnings in 144.43s
+```
+
+Pinned rates (micro-USD per million tokens), Claude Sonnet 5.5 list prices read
+from the Anthropic pricing page on 2026-12-22: input 2,000,000 ($2), cached
+input 100,000 ($0.10), output 10,000,000 ($10); version
+`anthropic-sonnet-5-5-2026-12-22`.
+
+Exact calculations asserted (`I / cached / O / reasoning`):
+
+| Tokens | Arithmetic | micro-USD |
+|---|---|---|
+| 12 / 0 / 18 / 0 (`/generate`) | 12x2e6 + 18x1e7 = 204,000,000 / 1e6 | **204** |
+| 1,000,000 / 0 / 0 / 0 | | 2,000,000 |
+| 1,000,000 / 1,000,000 / 0 / 0 | | 100,000 |
+| 0 / 0 / 1,000,000 / 0 | | 10,000,000 |
+| 1,000 / 400 / 500 / 200 | 600x2e6 + 400x1e5 + 500x1e7 = 6.24e9 / 1e6 | **6,240** |
+| same, reasoning 0 or 500 | reasoning not priced | 6,240 |
+| cached = input = 4, 5, 14, 15 | 0.4, 0.5, 1.4, 1.5 | 0, 1, 1, 2 (half up) |
+
+Integration results: one `/generate` stores 204 and the version and `/usage`
+shows 204; an idempotent replay returns 204 with no new event; three requests
+give 612; seeded 6,240 + 1 plus one request give 6,445 with breakdown input
+1,017, cached 405, output 518, reasoning 200; a legacy `NULL` event makes
+`total` null while `known_total` stays 6,445; month start is included, month end
+and the microsecond before the start are excluded (December rolls into January);
+another tenant's events change nothing; `meterflow_app` cannot update a cost;
+402 and 429 requests record no event; a pricing failure stores nothing and the
+same key succeeds on retry.
+
+One existing test changed on purpose:
+`test_successful_generate_creates_exactly_two_usage_events` asserted that cost
+is `null`; Phase 4 supersedes this and it now expects 204. The seeded-unknown
+test is unchanged and still passes. The seeding helper in `tests/conftest.py`
+gained optional arguments; its defaults behave as before.
+
+Mutation check: floor rounding (3 failures), reasoning added to output (4),
+unknown cost shown as zero (3), cost not stored (11) and an inclusive month end
+(2) were each caught; files were then restored byte for byte before the full run.
+
+Not verified: any real AI provider or Anthropic billing; real Stripe (see above).

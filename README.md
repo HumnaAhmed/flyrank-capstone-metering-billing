@@ -3,7 +3,7 @@
 A tenant-aware FastAPI usage metering and billing backend backed by PostgreSQL.
 It implements `POST /generate`, `GET /usage`, `GET /plans`,
 `POST /billing/checkout`, and `POST /webhooks/stripe`.
-Final AI pricing calculations are not included.
+AI-token cost is calculated in integer micro-USD at pinned rates (see "Cost and pricing").
 
 **Stripe status.** The Stripe Python SDK is integrated, but it has only been
 exercised against a mock provider, a replaced SDK HTTP client, and locally
@@ -73,7 +73,8 @@ What the migrations do:
 2. The same initial migration seeds the plan catalog — see “Seed data” below.
 3. `20261214_0002_audit_hardening` clears any pre-existing `meterflow_app`
    password (`PASSWORD NULL`), tightens grants, and makes unknown AI-token
-   cost nullable.
+   cost nullable (historical events keep it; new events are priced in Phase 4).
+   Phase 4 adds no migration.
 
 Because the hardening migration clears the application-role password,
 provision it **after** migrating, using your secret manager or PostgreSQL
@@ -225,6 +226,74 @@ State rules (see `app/billing/service.py`):
   unsupported price still blocks immediately. The mock provider holds no state,
   so under `mock` such a conflict stays unresolved.
 
+## Cost and pricing
+
+AI-token cost is calculated in integer micro-USD (1,000,000 micro-USD = $1)
+inside the `/generate` transaction and stored on the `ai_token` usage event with
+the pricing version. No floating-point number is used for money.
+
+```text
+cost_microusd = round_half_up(
+    ((input - cached) * input_rate + cached * cached_rate + output * output_rate)
+    / 1,000,000)
+```
+
+- `cached` is the part of `input` read from cache; it is charged at the cheaper
+  rate instead of the input rate, not in addition to it.
+- `output` already includes `reasoning` tokens. Reasoning is validated
+  (`reasoning <= output`) but never priced separately, so it is never counted twice.
+- Rates are pinned as integer constants in `app/config.py` (not environment
+  variables), in micro-USD per million tokens. They are Anthropic's API
+  standard prices for Claude Sonnet 5.5 as read from
+  <https://platform.claude.com/docs/en/about-claude/pricing> on 2026-12-22:
+
+| Token class | Published | Pinned rate | Version |
+|---|---|---|---|
+| Input | $2 / MTok | `2,000,000` | `anthropic-sonnet-5-5-2026-12-22` |
+| Cached input (cache read) | $0.10 / MTok | `100,000` | |
+| Output (includes reasoning) | $10 / MTok | `10,000,000` | |
+
+- The simulated `/generate` event is always 12 input, 0 cached, 18 output and
+  0 reasoning tokens: `12 x 2,000,000 + 18 x 10,000,000 = 204,000,000`, divided
+  by 1,000,000 is exactly **204 micro-USD** ($0.000204). No AI provider is
+  called; the rates only price the simulated tokens.
+- **API calls** are metered against the quota but cost **0** micro-USD, because
+  no separate API-call price has been specified.
+- Each event is rounded once and stored; a month's total is the sum of stored
+  event costs, so it can differ by a few micro-USD from rounding the whole month
+  once. Changing the rates later affects only new events: every event keeps its
+  own `pricing_version`, and history is never repriced or backfilled.
+- **Unknown is not zero.** Events recorded before pricing existed keep a `NULL`
+  cost. If any event this month is unpriced, `cost.total` is `null` and
+  `known_total` still shows the priced part. A month with no events costs `0`.
+
+`GET /usage` reports, for the current UTC month (`[start, end)` on
+`occurred_at`):
+
+```json
+{
+  "period": {"start": "2026-12-01T00:00:00Z", "end": "2027-01-01T00:00:00Z"},
+  "subscription": {"plan": "free", "status": "active"},
+  "usage": {
+    "api_calls": {"used": 1, "limit": 1000, "remaining": 999},
+    "ai_tokens": {"used": 30, "limit": 100000, "remaining": 99970,
+      "breakdown": {"input": 12, "cached_input": 0, "output": 18, "reasoning": 0}}
+  },
+  "cost": {"unit": "micro_usd", "total": 204, "known_total": 204,
+           "priced_events": 1, "unpriced_events": 0,
+           "pricing_versions": ["anthropic-sonnet-5-5-2026-12-22"]}
+}
+```
+
+`breakdown.input` includes cached tokens and `breakdown.output` includes
+reasoning tokens. Cached and reasoning counts other than zero are exercised by
+unit tests and seeded database events, not by `/generate`.
+
+The cost model assumes `cached` means cache *reads*. Anthropic also bills cache
+*writes* (1.25x or 2x the input price); the schema has no field for them, so
+they are not modelled. Anthropic's API reports cache reads outside
+`input_tokens`; a real adapter would add them in before storing.
+
 ## Request limits and deployment
 
 - **Webhook timestamps.** After the SDK verifies the signature, a signature
@@ -303,5 +372,11 @@ no Stripe credentials are needed.
 - A deferred event that never matches a checkout stays stored.
 - If saving a created Session fails, a payment for it is not recognised
   (`unknown_session`) and needs manual reconciliation.
+- Pricing is a simulation: no AI provider is called, `/generate` always uses 12/0/18/0
+  tokens, and cache writes are not modelled. Rates are a dated snapshot of a
+  published price list and must be reviewed by hand before reuse.
+- Events recorded before Phase 4 keep an unknown (`NULL`) cost; there is no
+  backfill, so a month that contains one reports `total: null`.
+- `/usage` covers the current UTC month only; there is no history or invoice endpoint.
 - One API process holds both database credentials; the separate role limits
   what each query path can do, not what a fully compromised process can do.

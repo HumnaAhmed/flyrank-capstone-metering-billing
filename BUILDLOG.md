@@ -150,3 +150,23 @@ Implemented with the assistance of Claude Code.
 - Reran `python -m pytest -v` on a new empty cluster after the documentation was
   final: 135 passed, 0 failed; `alembic current` reports `20261220_0004 (head)`.
   No code changed between runs. Stripe itself was not contacted.
+
+## Phase 4 - Cost calculation (2026-12-22)
+
+Implemented with the assistance of Claude Code.
+
+- Baseline: 135 tests passed before changes.
+- Added frozen integer pricing constants to `app/config.py` and a pure,
+  integer-only calculator in `app/pricing.py` (round half up, input validation).
+  Rates are Claude Sonnet 5.5 list prices; not environment-overridable.
+- `/generate` now prices the AI-token event inside its transaction and stores
+  `cost_microusd` and `pricing_version`; simulated tokens stay 12/0/18/0 (204).
+- `/usage` gained `known_total`, `priced_events`, `unpriced_events`,
+  `pricing_versions` and a token breakdown; `total` stays `null` if any event is
+  unpriced. API calls cost 0.
+- No migration; historical `NULL` costs are never backfilled or repriced.
+- Changed one Phase 2 assertion that encoded "cost unknown until pricing".
+- Added `capstone.yaml` with an assumed schema (no official template), and
+  updated README, DESIGN, architecture (diagram refreshed), API contract, data
+  model, decisions and `.env.example`.
+- Result: 191 passed, 0 failed on a fresh database at revision `20261220_0004`.

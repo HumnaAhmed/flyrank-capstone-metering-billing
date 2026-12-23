@@ -1,0 +1,31 @@
+# MeterFlow capstone descriptor.
+# ASSUMED SCHEMA: no official template was provided. The fields (run, seed,
+# test, base_url, endpoints) follow the original capstone brief; their exact
+# names and shapes are an assumption and should be adjusted to FlyRank's
+# template if one is supplied.
+name: meterflow
+description: Multi-tenant LLM usage metering and billing service (FastAPI, PostgreSQL).
+base_url: http://localhost:8000
+# Run after `alembic upgrade head` and after configuring DATABASE_URL (see README).
+run: python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+# Plans (free, pro) are seeded by the initial migration; no separate seed script.
+seed: python -m alembic upgrade head
+# Needs a dedicated *_test PostgreSQL database; see README "Integration tests".
+test: python -m pytest -v
+endpoints:
+  - method: GET
+    path: /plans
+    auth: none
+  - method: POST
+    path: /generate
+    auth: bearer API key
+    headers: [Idempotency-Key]
+  - method: GET
+    path: /usage
+    auth: bearer API key
+  - method: POST
+    path: /billing/checkout
+    auth: bearer API key
+  - method: POST
+    path: /webhooks/stripe
+    auth: Stripe signature (STRIPE_WEBHOOK_SECRET)

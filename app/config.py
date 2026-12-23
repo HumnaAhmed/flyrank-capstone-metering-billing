@@ -1,6 +1,19 @@
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Phase 4 pricing: frozen integers, deliberately NOT environment-overridable, so
+# a deployment cannot change what a recorded cost means. Units are micro-USD
+# per one million tokens (1,000,000 micro-USD = $1).
+# Source: Anthropic API standard pricing for Claude Sonnet 5.5, read from
+# https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-22:
+# input $2 / MTok, cache reads $0.10 / MTok, output $10 / MTok. Thinking tokens
+# are billed as output tokens (same source family, "Thinking pricing").
+# The simulated model is priced at these list rates; no provider is called.
+PRICING_VERSION = "anthropic-sonnet-5-5-2026-12-22"
+INPUT_RATE_MICROUSD_PER_MTOK = 2_000_000
+CACHED_INPUT_RATE_MICROUSD_PER_MTOK = 100_000
+OUTPUT_RATE_MICROUSD_PER_MTOK = 10_000_000
+
 
 class Settings(BaseSettings):
     database_url: str | None = None

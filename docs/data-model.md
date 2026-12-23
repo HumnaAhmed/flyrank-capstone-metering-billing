@@ -87,17 +87,21 @@ columns are null. For `ai_token`, all breakdowns are non-null and nonnegative,
 and `quantity = input_tokens + output_tokens`. Thus cached input is a subset
 of input and reasoning is already inside output; neither is added to total a
 second time. `cost_microusd` stores the final integer cost when it is known.
-AI-token usage may be recorded for quota metering before pricing is configured;
-its cost remains `NULL` until a valid pinned price is available. Never use a
-zero-cost fallback or record a placeholder as a cost.
-For AI-token events, future Phase 4 configuration pins integer rates in
-micro-USD per million tokens. Cost is computed with integer arithmetic:
+Since Phase 4, `/generate` stores the cost and `pricing_version` on every new
+AI-token event. Events recorded before Phase 4 keep `NULL` (unknown), are never
+backfilled or repriced, and are never read as zero.
+For AI-token events, Phase 4 pins integer rates in `app/config.py` in
+micro-USD per million tokens (input 2,000,000, cached input 100,000, output
+10,000,000; version `anthropic-sonnet-5-5-2026-12-22`). Cost is computed with
+integer arithmetic:
 `round_half_up(((input - cached_input) * uncached_rate + cached_input *
 cached_rate + output * output_rate) / 1,000,000)`. The cached rate must be
 lower than the uncached-input rate. Reasoning is already part of `output`, so
 there is no separate reasoning charge. API-call events have no direct
-provider-cost charge; `/usage` cost is the sum of known AI-token event costs
-and is unknown when any current-period AI-token event is unpriced.
+provider-cost charge: they are stored with cost 0 and no pricing version, and
+are excluded from `priced_events`. `/usage` cost is the sum of known AI-token
+event costs and is unknown (`null`) when any current-period AI-token event is
+unpriced. No schema change was needed for Phase 4.
 
 Index `(tenant_id, usage_type, occurred_at)` supports monthly quota and usage
 queries. Index `(tenant_id, occurred_at)` supports tenant usage history.
@@ -187,6 +191,6 @@ Both tables have RLS with a policy for `meterflow_billing` only.
   owner/migration credentials are not used by the API process.
 
 All known money remains integer storage. API responses expose `cost_microusd`
-as an integer when known and `null` when pricing has not yet been configured;
+as an integer when known and `null` for events recorded without pricing;
 rendering a decimal dollar string is presentation only and must not introduce
 float-based accounting.

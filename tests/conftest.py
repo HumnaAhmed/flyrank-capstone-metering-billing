@@ -93,7 +93,22 @@ def provision_tenant(
     return raw_key, key_hash, tenant_id
 
 
-def add_usage(tenant_id: uuid.UUID, usage_type: str, quantity: int):
+def add_usage(
+    tenant_id: uuid.UUID,
+    usage_type: str,
+    quantity: int,
+    *,
+    tokens: tuple[int, int, int, int] | None = None,
+    cost_microusd: int | None = None,
+    pricing_version: str | None = None,
+    occurred_at=None,
+):
+    """Seed one usage event as the admin role.
+
+    Defaults keep the Phase 2 behaviour: an ai_token event is all input, with an
+    unknown (NULL) cost. `tokens` is (input, cached, output, reasoning); when
+    given, `quantity` must equal input + output (the table enforces it).
+    """
     request_id = uuid.uuid4()
     with psycopg.connect(ADMIN_URL) as conn:
         with conn.cursor() as cur:
@@ -119,13 +134,20 @@ def add_usage(tenant_id: uuid.UUID, usage_type: str, quantity: int):
                 }
                 # Quantity must equal input + output.
                 values["input_tokens"] = quantity
-            cost_microusd = 0 if usage_type == "api_call" else None
+                if tokens is not None:
+                    values = dict(zip(
+                        ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens"),
+                        tokens,
+                    ))
+            if usage_type == "api_call":
+                cost_microusd = 0
+                pricing_version = None
             cur.execute(
                 """INSERT INTO usage_events
                    (id,tenant_id,metering_request_id,usage_type,quantity,input_tokens,
                     cached_input_tokens,output_tokens,reasoning_tokens,cost_microusd,
                     pricing_version,occurred_at,created_at)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,COALESCE(%s, CURRENT_TIMESTAMP),CURRENT_TIMESTAMP)""",
                 (
                     uuid.uuid4(),
                     tenant_id,
@@ -137,6 +159,8 @@ def add_usage(tenant_id: uuid.UUID, usage_type: str, quantity: int):
                     values["output_tokens"],
                     values["reasoning_tokens"],
                     cost_microusd,
+                    pricing_version,
+                    occurred_at,
                 ),
             )
 
