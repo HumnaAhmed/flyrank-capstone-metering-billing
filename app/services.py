@@ -105,7 +105,11 @@ class MeteringService:
         subscription = self.repository.lock_current_subscription(tenant_id)
         period_start, period_end = month_window(now)
 
-        if subscription is None or subscription[0].status not in USABLE_STATUSES:
+        if (
+            subscription is None
+            or subscription[0].status not in USABLE_STATUSES
+            or not subscription[0].price_supported
+        ):
             status = 402
             body = error_result(
                 status,
@@ -228,6 +232,12 @@ class UsageService:
                 "A current subscription is required to report usage.",
             )
         current, plan = subscription
+        if not current.price_supported:
+            raise DomainResult(
+                402,
+                "payment_required",
+                "The subscription's price does not grant access to this plan.",
+            )
         api_used = self.repository.usage_quantity(
             tenant_id, "api_call", period_start, period_end
         )
@@ -257,6 +267,23 @@ class UsageService:
             },
             "cost": {"unit": "micro_usd", "total": cost_total},
         }
+
+
+class SubscriptionService:
+    """Tenant-side subscription reads for billing, as meterflow_app."""
+
+    def __init__(self, db: Session):
+        self.db = db
+        self.repository = MeteringRepository(db)
+
+    def require_upgradeable(self, tenant_id: uuid.UUID) -> None:
+        subscription = self.repository.current_subscription(tenant_id)
+        if subscription is None or subscription[0].status not in USABLE_STATUSES:
+            raise DomainResult(402, "payment_required", "A usable subscription or payment is required.")
+        if subscription[1].code != "free":
+            raise DomainResult(409, "already_subscribed", "The tenant already has a paid plan.")
+        self.repository.clear_tenant_context()
+        self.db.commit()
 
 
 class PlanService:

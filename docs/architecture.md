@@ -74,18 +74,16 @@ context rows by setting a session variable. The context is cleared before a
 successful transaction commits and is rolled back on failure. Application
 predicates provide an additional isolation layer.
 
-### Background job layer
+### Webhook processing
 
-A worker claims pending or retryable Stripe webhook rows using
-`FOR UPDATE SKIP LOCKED`, processes each event idempotently, and updates the
-matching subscription. For subscription lifecycle notifications it reconciles
-against the current Stripe test-mode subscription state (rather than blindly
-applying a stale event snapshot), verifies the tenant/customer association, and
-then commits the local state change. Failures are recorded with a bounded
-attempt count and backoff; exhausted events remain visible for operator review
-rather than being silently discarded. A unique Stripe event ID prevents
-duplicate deliveries from causing duplicate state changes. The worker is a
-later-phase component, not part of today's implementation.
+Webhooks are processed synchronously: signature verification, then one
+transaction that records the event ID, takes an advisory lock on the Stripe
+subscription ID, and applies the change. A failure rolls everything back and
+Stripe redelivers. The background worker proposed in Phase 1 was not built.
+
+`app/billing/` holds the provider interface, mock and SDK adapters, event
+parsing, and the only code that connects as `meterflow_billing`. Everything
+else keeps using `meterflow_app`.
 
 ## Billable request and quota transaction
 

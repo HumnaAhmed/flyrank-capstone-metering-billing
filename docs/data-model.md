@@ -45,6 +45,7 @@ is chosen in this phase. Test-mode Stripe price IDs will be configured later.
 | `stripe_subscription_id` | `VARCHAR(255)` | Nullable, unique when present |
 | `current_period_start`, `current_period_end` | `TIMESTAMPTZ` | Nullable until known; UTC |
 | `ended_at` | `TIMESTAMPTZ` | Null only while this is the tenant's current record |
+| `price_supported` | `BOOLEAN` | Not null, default true; false denies access while Stripe bills another price, without changing `status` |
 | `created_at`, `updated_at` | `TIMESTAMPTZ` | Not null; UTC |
 
 One partial unique index on `tenant_id WHERE ended_at IS NULL` guarantees at
@@ -147,18 +148,24 @@ separate fixed-search-path `SECURITY DEFINER` function. The context is cleared
 before a successful commit and rolled back with failed transactions, so a
 caller cannot select another tenant by setting a custom PostgreSQL GUC.
 
-### `stripe_webhook_events` — supporting webhook deduplication/retries
+### `stripe_webhook_events` — webhook deduplication and deferral
 
-`id UUID PK`; `stripe_event_id VARCHAR(255) NOT NULL UNIQUE`;
-`event_type VARCHAR(120) NOT NULL`; `stripe_object_id VARCHAR(255) NULL`;
-`payload JSONB NOT NULL` (minimum necessary verified event data);
-`status VARCHAR(16) NOT NULL` (`pending`, `processing`, `processed`, `failed`);
-`attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0)`;
-`received_at TIMESTAMPTZ NOT NULL`; `next_attempt_at TIMESTAMPTZ NULL`;
-`processed_at TIMESTAMPTZ NULL`; `last_error TEXT NULL` (sanitized, no secrets).
-Index `(status, next_attempt_at)` for worker claims and `(event_type,
-received_at)` for operations. Stripe's event ID uniqueness makes deliveries
-deduplicable; the row is persisted only after signature verification.
+`id UUID PK`; `stripe_event_id VARCHAR(255) NOT NULL UNIQUE`; `event_type`;
+`stripe_object_id`; `stripe_subscription_id`; `event_created TIMESTAMPTZ`;
+`payload JSONB` (only the fields synchronisation needs); `status` (`received`,
+`applied`, `ignored`, `deferred`); `reason`; `received_at`; `processed_at`.
+Index `(stripe_subscription_id, status, event_created)`.
+
+### `stripe_checkout_sessions` — tenant binding
+
+`id UUID PK`; `tenant_id UUID NOT NULL FK tenants`; `stripe_session_id UNIQUE`;
+`price_id`; `status` (`creating`, `open`, `completed`, `expired`, `failed`);
+`stripe_customer_id`; `stripe_subscription_id UNIQUE`; `created_at`;
+`expires_at`; `completed_at`. A partial unique index allows one `creating` or
+`open` row per tenant.
+
+Both tables have RLS with a policy for `meterflow_billing` only.
+`meterflow_app` has no privileges on them.
 
 ## Relationships and isolation
 

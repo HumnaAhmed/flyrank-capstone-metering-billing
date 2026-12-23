@@ -74,3 +74,79 @@ Implemented with the assistance of Kilo.
 - **Stored-error request ID (`app/services.py`, `app/main.py`)**: `MeteringService.generate` now accepts the middleware correlation ID and stores it in new stored error responses; `POST /generate` returns a copy of stored error bodies with the current response's `request_id` and sets the identical `X-Request-ID` header. Status, error code/message/details, and idempotent replay semantics are preserved; only the per-response correlation ID is refreshed on replay. Added `test_stored_generate_error_request_id_matches_header`.
 - **Unknown AI cost in test fixtures (`tests/conftest.py`)**: `add_usage` now inserts `cost_microusd=NULL` for seeded `ai_token` events (unknown pricing) while keeping `0` for `api_call` (no separate provider-cost charge). Added `test_seeded_unknown_ai_token_cost_remains_null`, which also verifies the `/usage` cost total stays `null`.
 - **Validation (2026-12-15)**: `py -m compileall -q app alembic tests` passed (exit 0). Against a fresh disposable PostgreSQL 18 cluster on port `55432` (`meterflow_cleanup_test`), `alembic upgrade head` passed (exit 0, revision `20261214_0002` verified) and `py -m pytest tests/test_phase2.py -vv` passed with `16 passed, 2 warnings in 7.44s` (exit 0; same Starlette/`httpx` and pytest-asyncio deprecation warnings as before). The disposable cluster was stopped and its temporary data removed. `git diff --check` passed, a credential scan found only placeholders/fake sentinels, and `.env` remains absent, untracked, and gitignored. No files were staged, committed, or pushed.
+
+## Phase 3 - Stripe integration (2026-12-20)
+
+Implemented with the assistance of Claude Code.
+
+### Decisions
+
+- Subscription writes use a new `meterflow_billing` role instead of widening
+  `meterflow_app` or adding a `SECURITY DEFINER` upgrade function.
+- Webhooks are processed synchronously in one transaction; the background
+  worker in the Phase 1 design was not built.
+- Ordering uses event timestamps, with cancellation final. Same-timestamp
+  conflicts are never ranked by status; the provider's current object decides.
+- After signature verification the raw JSON is parsed directly, because
+  `StripeObject` is not a `dict` in the pinned SDK.
+- The tenant is bound only through our stored Checkout Session.
+
+### Problems found while building
+
+- A webhook that failed with `503` or `500` left its billing session open,
+  holding locks, so a redelivery blocked and the test run hung. The billing
+  service now owns the session in a `with` block.
+- Ending a subscription row while `/generate` waited on it would have produced
+  a saved, replayable `402`. `lock_current_subscription` now retries once.
+- The existing RLS policy on `subscriptions` applies to every role, so
+  `meterflow_billing` needs EXECUTE on `meterflow_current_tenant()`, which
+  returns NULL for it.
+
+### Validation
+
+16 Phase 2 tests passed before changes; 92 tests passed on a fresh cluster
+after. No real Stripe service was contacted. Details are in `EVIDENCE.md`.
+
+## Phase 3 - Unsupported prices fail closed (2026-12-20)
+
+Implemented with the assistance of Claude Code.
+
+- The first Phase 3 rule ignored updates carrying another price, which left the
+  tenant on Pro. Such updates now remove access.
+- Stripe's status is not rewritten. A separate `price_supported` column
+  (migration `20261220_0004`) records entitlement, so the plan row and status
+  stay truthful and no Free entitlement is implied.
+- This applies to early (deferred) events too: they are still replayed only
+  after the customer and binding match, and a wrong price can only restrict.
+- Same-timestamp conflicts: an unsupported price blocks immediately if the
+  provider's current object is unavailable; a restore is never guessed.
+- 107 tests passed on fresh databases; details are in `EVIDENCE.md`.
+
+## Phase 3 - Final verification (2026-12-20)
+
+Reviewed with the assistance of Claude Code.
+
+- Fixed an ordering gap for unsupported prices with an unrecognised status, and
+  removed the usable placeholder webhook secret from `.env.example`.
+- Restored the customer-check test case lost when price tests were replaced.
+- `python -m pytest -v` on a fresh database: 110 passed, 0 failed. Stripe itself
+  was not contacted.
+
+## Phase 3 - Hardening pass (2026-12-22)
+
+Implemented with the assistance of Claude Code.
+
+- Signatures dated more than 60 seconds ahead are refused after the SDK check.
+- A same-timestamp lookup is trusted only if it names the same subscription and
+  bound customer; otherwise it is ignored, and the delivery is retried unless an
+  unsupported price lets access be restricted at once.
+- Checkout is limited to 5 requests per tenant per hour. The webhook endpoint is
+  not limited in the application; the README documents proxy-level limits.
+- `python -m pytest -v` on a fresh database: 135 passed, 0 failed. Stripe itself
+  was not contacted.
+
+## Phase 3 - Post-documentation rerun (2026-12-22)
+
+- Reran `python -m pytest -v` on a new empty cluster after the documentation was
+  final: 135 passed, 0 failed; `alembic current` reports `20261220_0004 (head)`.
+  No code changed between runs. Stripe itself was not contacted.
