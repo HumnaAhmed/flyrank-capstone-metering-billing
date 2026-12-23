@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
+from app.config import PRICING_VERSION
+from app.pricing import calculate_cost_microusd
 from app.repositories import MeteringRepository
 
 
@@ -163,13 +165,20 @@ class MeteringService:
                     token_breakdown=(None, None, None, None),
                     now=now,
                 )
+                # Priced in this transaction, so the cost commits (or rolls back)
+                # together with the events and the saved idempotent response.
+                cost_microusd = calculate_cost_microusd(
+                    SIMULATED_INPUT_TOKENS, 0, SIMULATED_OUTPUT_TOKENS, 0
+                )
                 self.repository.add_usage_event(
                     tenant_id=tenant_id,
                     request_id=request_id,
                     usage_type="ai_token",
                     quantity=30,
-                    token_breakdown=(12, 0, 18, 0),
+                    token_breakdown=(SIMULATED_INPUT_TOKENS, 0, SIMULATED_OUTPUT_TOKENS, 0),
                     now=now,
+                    cost_microusd=cost_microusd,
+                    pricing_version=PRICING_VERSION,
                 )
                 self.repository.flush()
                 body = {
@@ -184,7 +193,7 @@ class MeteringService:
                             "reasoning": 0,
                             "total": 30,
                         },
-                        "cost_microusd": None,
+                        "cost_microusd": cost_microusd,
                     },
                 }
 
@@ -244,7 +253,7 @@ class UsageService:
         token_used = self.repository.usage_quantity(
             tenant_id, "ai_token", period_start, period_end
         )
-        cost_total = self.repository.usage_cost_total(tenant_id, period_start, period_end)
+        summary = self.repository.ai_token_summary(tenant_id, period_start, period_end)
         self.repository.clear_tenant_context()
         self.db.commit()
         return {
@@ -263,9 +272,23 @@ class UsageService:
                     "used": token_used,
                     "limit": plan.monthly_ai_token_limit,
                     "remaining": max(plan.monthly_ai_token_limit - token_used, 0),
+                    "breakdown": {
+                        "input": summary["input"],
+                        "cached_input": summary["cached_input"],
+                        "output": summary["output"],
+                        "reasoning": summary["reasoning"],
+                    },
                 },
             },
-            "cost": {"unit": "micro_usd", "total": cost_total},
+            "cost": {
+                "unit": "micro_usd",
+                # Unknown (null) while any event this month is unpriced.
+                "total": None if summary["unpriced_events"] else summary["known_total"],
+                "known_total": summary["known_total"],
+                "priced_events": summary["priced_events"],
+                "unpriced_events": summary["unpriced_events"],
+                "pricing_versions": summary["pricing_versions"],
+            },
         }
 
 

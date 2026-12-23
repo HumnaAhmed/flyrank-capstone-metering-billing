@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import case, func, null, select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -99,25 +99,46 @@ class MeteringRepository:
         )
         return int(self.db.execute(statement).scalar_one())
 
-    def usage_cost_total(
+    def ai_token_summary(
         self,
         tenant_id: uuid.UUID,
         period_start: datetime,
         period_end: datetime,
-    ) -> int | None:
-        unknown_cost_count = func.count().filter(UsageEvent.cost_microusd.is_(None))
-        known_cost_sum = func.coalesce(func.sum(UsageEvent.cost_microusd), 0)
-        statement = (
-            select(case((unknown_cost_count > 0, null()), else_=known_cost_sum))
-            .where(
-                UsageEvent.tenant_id == tenant_id,
-                UsageEvent.usage_type == "ai_token",
-                UsageEvent.occurred_at >= period_start,
-                UsageEvent.occurred_at < period_end,
-            )
+    ) -> dict:
+        """Month totals over ai_token events: token classes and cost.
+
+        Events with a NULL cost are counted as unpriced and contribute nothing
+        to known_total; they are never treated as zero cost.
+        """
+        zero = func.coalesce
+        statement = select(
+            zero(func.sum(UsageEvent.input_tokens), 0),
+            zero(func.sum(UsageEvent.cached_input_tokens), 0),
+            zero(func.sum(UsageEvent.output_tokens), 0),
+            zero(func.sum(UsageEvent.reasoning_tokens), 0),
+            zero(func.sum(UsageEvent.cost_microusd), 0),
+            func.count().filter(UsageEvent.cost_microusd.is_not(None)),
+            func.count().filter(UsageEvent.cost_microusd.is_(None)),
+            func.array_agg(func.distinct(UsageEvent.pricing_version)).filter(
+                UsageEvent.pricing_version.is_not(None)
+            ),
+        ).where(
+            UsageEvent.tenant_id == tenant_id,
+            UsageEvent.usage_type == "ai_token",
+            UsageEvent.occurred_at >= period_start,
+            UsageEvent.occurred_at < period_end,
         )
-        value = self.db.execute(statement).scalar_one()
-        return None if value is None else int(value)
+        row = self.db.execute(statement).one()
+        return {
+            "input": int(row[0]),
+            "cached_input": int(row[1]),
+            "output": int(row[2]),
+            "reasoning": int(row[3]),
+            "known_total": int(row[4]),
+            "priced_events": int(row[5]),
+            "unpriced_events": int(row[6]),
+            "pricing_versions": sorted(row[7] or []),
+        }
 
     def add_usage_event(
         self,
@@ -128,6 +149,8 @@ class MeteringRepository:
         quantity: int,
         token_breakdown: tuple[int | None, int | None, int | None, int | None],
         now: datetime,
+        cost_microusd: int | None = None,
+        pricing_version: str | None = None,
     ) -> None:
         self.db.add(
             UsageEvent(
@@ -140,8 +163,10 @@ class MeteringRepository:
                 cached_input_tokens=token_breakdown[1],
                 output_tokens=token_breakdown[2],
                 reasoning_tokens=token_breakdown[3],
-                cost_microusd=0 if usage_type == "api_call" else None,
-                pricing_version=None,
+                # API calls carry no separate price (always 0). An ai_token event
+                # is priced by the caller or stays NULL (unknown), never 0.
+                cost_microusd=0 if usage_type == "api_call" else cost_microusd,
+                pricing_version=None if usage_type == "api_call" else pricing_version,
                 occurred_at=now,
                 created_at=now,
             )

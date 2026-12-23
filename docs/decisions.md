@@ -11,7 +11,7 @@
 | Idempotency | `UNIQUE (tenant_id, idempotency_key)` on `metering_requests`, plus `UNIQUE (metering_request_id, usage_type)` on events | One logical operation per tenant/key while supporting the two distinct `/generate` usage events. |
 | Concurrent quota checks | Lock the tenant's current subscription row before summing and inserting | Serializes billable quota decisions for one tenant; unrelated tenants remain independent. |
 | Duplicate result | Persist request hash, response status, and response JSON in the same transaction as usage | Matching retries return the original result; a key reused with different input gets 409. |
-| Cost storage | Nullable integer micro-USD (`BIGINT`; one million units per USD) until pinned pricing exists | Retains sub-cent precision without floating-point storage and keeps unknown cost distinct from zero. |
+| Cost storage | Nullable integer micro-USD (`BIGINT`; one million units per USD); `NULL` only for events recorded before Phase 4 pricing | Retains sub-cent precision without floating-point storage and keeps unknown cost distinct from zero. |
 | Token categories | `cached_input <= input`; `reasoning <= output`; total is input + output | Cached tokens are a cheaper subset of input; reasoning is already part of output and is never double-counted. |
 | Stripe | Test mode only; verify signatures; unique event ID; process/retry asynchronously | Avoids real payments and makes duplicate/out-of-order delivery manageable. |
 | Stripe account fallback | Mock adapter and local signed test fixtures | The project remains completable with free local tools; tests must not be presented as a live Stripe transaction. |
@@ -54,3 +54,18 @@ documented mock/test-fixture path rather than claiming live integration.
 | Ordering | Event time; same-time conflicts read provider state | No status is assumed to be safer than another. |
 | Early events | Store as deferred; validate on replay | Metadata alone never selects a tenant. |
 | Unsupported price | Deny with 402; keep Stripe status and plan row | Fails closed without inventing a status or granting Free. |
+
+## Phase 4 decisions
+
+| Decision | Choice | Reason |
+|---|---|---|
+| Pricing reference | Claude Sonnet 5.5 standard API list prices: input $2, cache read $0.10, output $10 per MTok; version `anthropic-sonnet-5-5-2026-12-22` | A real, dated, citable price list for a simulated model. |
+| Where rates live | Frozen integer constants in `app/config.py`, not environment variables | A deployment cannot silently change what a stored cost means. |
+| Money type | Integer micro-USD per million tokens; round half up with integer arithmetic | No float anywhere on the money path. |
+| Rounding | Once per event; month total is the sum of stored costs | Auditable; may differ by a few micro-USD from rounding a month once. |
+| Reasoning tokens | Part of output, validated, never a separate charge | Prevents double counting. |
+| API calls | Metered for quota, cost 0 | No API-call price was specified. |
+| Unknown cost | Historical `NULL` stays `NULL`; `total` is `null` if any event is unpriced, with `known_total` beside it | Unknown is never silently zero; no backfill or repricing. |
+| Simulated tokens | Fixed 12/0/18/0 (204 micro-USD); cached and reasoning priced via unit tests and seeded events | Keeps the Phase 2 quota behaviour (30 tokens). |
+| Migration | None | Existing columns and grants already support the fields. |
+| Phase 2 test changed | `test_successful_generate_creates_exactly_two_usage_events` now expects 204 instead of `null` | Phase 4 deliberately supersedes "cost unknown until pricing". |

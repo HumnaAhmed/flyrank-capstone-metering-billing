@@ -2,25 +2,36 @@
 
 ## Components and request flow
 
-MeterFlow is one deployable FastAPI application, one PostgreSQL database, and a
-small background worker—not a set of microservices. The API and worker share
-business services and repositories, but run with separate process entry points
-and appropriately scoped database permissions.
+MeterFlow is one deployable FastAPI application and one PostgreSQL database,
+not a set of microservices. Stripe webhooks are processed inside the request;
+the background worker proposed in Phase 1 was not built. The application uses
+two database roles: `meterflow_app` for tenant traffic and `meterflow_billing`,
+used only by `app/billing/`, for subscription writes.
 
 ```mermaid
 flowchart LR
     Client[Client] -->|Bearer API key| HTTP[FastAPI HTTP layer]
     HTTP --> Auth[API-key authentication]
-    Auth --> Service[Business services]
-    Service --> Repo[Repositories]
-    Repo --> DB[(PostgreSQL)]
-    DB --> Core[Tenants, plans, subscriptions, usage events]
-    DB --> Support[API keys, metering requests, Stripe events]
-    Service -->|test-mode only, later phase| Stripe[Stripe Checkout / API]
-    Stripe -->|signed webhook| HTTP
-    DB -->|pending / retryable events| Worker[Background worker]
-    Worker --> Service
+    Auth --> Metering[Metering service: /generate, /usage]
+    Metering --> Pricing[Pricing calculator<br/>integer micro-USD, pinned rates in config]
+    Metering --> Repo[Repositories as meterflow_app]
+    Repo --> DB[(PostgreSQL with RLS)]
+    DB --> Core[Tenants, plans, subscriptions]
+    DB --> Usage[Metering requests and usage events<br/>tokens, cost_microusd, pricing_version]
+    Client -->|POST /billing/checkout| HTTP
+    HTTP --> Billing[Billing service]
+    Billing -->|mock provider or Stripe SDK, test mode| Provider[Billing provider]
+    Provider -.->|signed webhook, verified with SDK| HTTP
+    Billing --> BillingDB[Billing repository as meterflow_billing]
+    BillingDB --> DB
 ```
+
+Phase 4 cost path: `/generate` computes the event cost with the pure pricing
+calculator inside the same transaction that reserves the idempotency key,
+checks quota and inserts both usage events, so cost, events and the saved
+response commit or roll back together. `/usage` sums stored event costs for the
+current UTC month. Stripe has only been exercised with a mock provider and
+locally signed events, never real Stripe.
 
 ### API / HTTP layer
 
@@ -40,15 +51,19 @@ Services own policy and transaction boundaries:
   reserves its client key once, then applies the same quota and event-writing
   logic to both usage types in one transaction; it does not call `record`
   twice with the same key.
-- `UsageService` builds the authenticated tenant's current-month usage and cost
-  response.
-- `BillingService` creates a test-mode Checkout session and records the
-  verified webhook event for asynchronous processing.
-- `SubscriptionService` applies valid Stripe subscription state changes.
+- `UsageService` builds the authenticated tenant's current-month usage, token
+  breakdown and cost response from stored events.
+- `app/pricing.py` is the pure, integer-only cost calculator; it validates token
+  counts and has no database or configuration side effects. Rates and the
+  pricing version live in `app/config.py`.
+- `CheckoutService` and `WebhookService` (in `app/billing/`) create a test-mode
+  Checkout session and apply verified, deduplicated webhook events
+  synchronously.
+- `SubscriptionService` only reads whether a tenant may upgrade.
 
 The dummy generate operation determines simulated token counts server-side.
 Quota decisions happen before the billable action. No external AI call is
-performed in Phase 1.
+performed; simulated token counts are priced at pinned rates.
 
 ### Repository / data access layer
 
@@ -123,10 +138,12 @@ verified Stripe event intake are not tenant data reads; webhook processing
 resolves the subscription to its tenant before applying tenant-scoped updates.
 Database constraints remain authoritative if application code has a bug.
 
-AI-token event cost is unknown (`NULL`) until valid pinned pricing
-configuration exists. Usage responses report a `null` cost total if any
-AI-token event in the period is unpriced; this avoids representing unknown
-cost as zero.
+AI-token events are priced in the `/generate` transaction by the pure
+`app/pricing.py` calculator using integer rates pinned in `app/config.py`.
+Events recorded before Phase 4 keep an unknown (`NULL`) cost and are never
+repriced. `/usage` reports a `null` cost total if any AI-token event in the
+period is unpriced, plus `known_total` and the unpriced count; unknown cost is
+never shown as zero.
 
 Stripe is restricted to test mode. If credentials or an account are
 unavailable, later integration work must use a mock adapter and local signed
