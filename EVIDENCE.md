@@ -369,3 +369,44 @@ unknown cost shown as zero (3), cost not stored (11) and an inclusive month end
 (2) were each caught; files were then restored byte for byte before the full run.
 
 Not verified: any real AI provider or Anthropic billing; real Stripe (see above).
+
+## Invalid input returns 4xx, not 500 (2026-12-24)
+
+Before the fix, an authenticated `POST /generate` or `POST /billing/checkout`
+returned `500` for a body not sent as JSON (no `Content-Type`, form data, plain
+text, binary), for `NaN`/`Infinity`, and for a lone surrogate in a value or key.
+
+Executed without a database (authentication stubbed; the database URL points at
+a closed port):
+
+```text
+python -m pytest tests/test_error_handling.py --noconftest
+before the fix: 43 failed, 13 passed
+after the fix:  56 passed
+python -m pytest tests/test_pricing.py --noconftest
+36 passed
+```
+
+Then on a new, disposable PostgreSQL 18.4 cluster, both databases migrated from
+empty to `20261220_0004` (Python 3.14.0, FastAPI 0.162.0, Pydantic 2.14.2,
+SQLAlchemy 2.1.10):
+
+```text
+python -m pytest -v
+collected 252 items
+252 passed, 2 warnings in 118.19s
+```
+
+252 = the earlier 191, 56 no-database error tests and 5 database tests in
+`tests/test_error_handling_db.py`. The warnings are the same two dependency
+deprecations as before. This is the latest full result.
+
+A real uvicorn server was also probed with the code from `main` and with the
+fix (84 requests each, real authentication and database): `main` returned 500
+for 25 of them; with the fix the only 500s were three deliberately induced
+database permission failures, and no non-2xx request wrote a row.
+
+This does not show that no input can cause a 500. Known and not fixed: a
+**validly signed** webhook still returns 500, storing nothing, for very deeply
+nested JSON, a NUL or lone surrogate in a stored field, or an event type over
+120 characters.

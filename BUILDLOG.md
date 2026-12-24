@@ -170,3 +170,17 @@ Implemented with the assistance of Claude Code.
   updated README, DESIGN, architecture (diagram refreshed), API contract, data
   model, decisions and `.env.example`.
 - Result: 191 passed, 0 failed on a fresh database at revision `20261220_0004`.
+
+## Fix: 500 on invalid input (2026-12-24)
+
+Found by a Claude Code audit, fixed with Claude Code.
+
+- Cause: the validation handler returned Pydantic's raw errors, including the
+  client's input; bytes, `NaN` and lone surrogates cannot be written as JSON, so
+  the handler itself crashed.
+- Earlier work missed it: no test sent a non-JSON or unencodable body.
+- Fix: `app/main.py` returns only `type`, `loc` and `msg`. The `422` response
+  no longer includes `input`, `ctx` or `url`.
+- `python -m pytest -v` on a new disposable PostgreSQL 18 cluster: 252 passed.
+- Still open, outside this fix: some validly signed but abnormal webhook
+  payloads return 500 (deep nesting, NUL or lone surrogate, very long type).
