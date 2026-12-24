@@ -235,6 +235,40 @@ only. The price is server configuration and is not accepted from the client.
   events); `413 payload_too_large`; `503 billing_unavailable` (unconfigured, or
   events that cannot yet be ordered); `500` persistence failure. Nothing is
   recorded on an error, so redelivery is safe.
+- A correctly signed body is also `400 malformed_event` unless it is a UTF-8
+  JSON object with at most 100 levels of nested objects and arrays (the event
+  itself is level 1). Only the fields below are inspected; the nesting limit
+  applies to the whole body.
+- A *text value* is a non-empty string of at most 255 characters with no NUL or
+  surrogate code point. *Optional* means that an absent or `null` value is
+  accepted; any other value must still be a text value.
+
+  | Field | Rule |
+  |---|---|
+  | `livemode` | Required, and must be the JSON value `false`. |
+  | `object` | `v2.core.event` (a thin event) is refused. |
+  | `type` | Required text value, at most 120 characters. |
+  | `id` | Required text value. |
+  | `created` | Required. Converted to an integer, so numeric strings, decimals (truncated) and booleans are also accepted. `null`, other strings, non-finite and out-of-range values are refused. |
+  | `data.object` | Required object. |
+  | `data.object.id` | Optional, but required for the three handled types. |
+
+- `checkout.session.completed`: `mode`, `payment_status` and
+  `client_reference_id` are optional. `customer` and `subscription` are
+  optional references: an ID string, or an expanded object of which only `id`
+  is read and checked (an object without `id` counts as absent).
+- `customer.subscription.updated` and `.deleted`: `status` is a required text
+  value and `customer` an optional reference. A price is read only when
+  `items.data` has exactly one entry: `price` there is an optional object and
+  `price.id` is optional. It is not a reference, so a bare ID string is
+  refused, as are `items`, `items.data` entries or `price` values of a shape
+  that cannot be read.
+- `current_period_start` and `current_period_end` (on the item, otherwise on
+  the subscription) never cause a `400`. Unless both are integers within the
+  datetime range (`true` counts as 1) and the end is after the start, both are ignored: the stored
+  period is kept and the rest of the event is applied by the usual rules.
+- A value accepted here can still leave the event ignored or deferred, for
+  example a checkout without a customer.
 
 ## Shared status semantics
 
