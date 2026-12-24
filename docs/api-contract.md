@@ -27,6 +27,22 @@ Errors use one shape:
 `details` may be `null` when not applicable. Error codes are stable machine
 identifiers. The request ID is a server-generated correlation ID.
 
+A request that fails validation returns `422 validation_error`. This includes a
+body that is not sent as `Content-Type: application/json` (missing header, form
+data, plain text or binary), malformed or empty JSON, a non-object root, and
+missing, unknown or wrongly typed fields. `details.errors` lists only where and
+why; submitted values are never returned, although the name of an unknown
+field does appear in `loc`:
+
+```json
+{ "errors": [ { "type": "missing", "loc": ["body", "prompt"], "msg": "Field required" } ] }
+```
+
+A body that cannot be decoded at all (for example invalid UTF-8) returns
+`400 http_error`. On protected routes, a missing or invalid API key returns
+`401` before the body is validated, except that a body sent as JSON that cannot
+be parsed is refused first (`422` if malformed, `400` if undecodable).
+
 ## `POST /generate`
 
 Dummy billable action; does not call an AI provider. The server simulates token

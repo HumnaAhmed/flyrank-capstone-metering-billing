@@ -58,10 +58,31 @@ async def domain_result_handler(request: Request, exc: DomainResult) -> JSONResp
     return JSONResponse(status_code=exc.status_code, content=body, headers={"X-Request-ID": request_id})
 
 
+def _safe_validation_errors(exc: RequestValidationError) -> list[dict]:
+    """Where and why validation failed, without anything JSON cannot carry.
+
+    Raw Pydantic errors hold the client's input: bytes (non-JSON content type),
+    NaN/Infinity or lone surrogates, which crash response serialisation. Input
+    and context are therefore never returned. Field names in `loc` are also
+    client-controlled, so unencodable characters in them are escaped.
+    """
+
+    def part(value):
+        if isinstance(value, int):
+            return value
+        return str(value).encode("utf-8", "backslashreplace").decode("utf-8")
+
+    return [
+        {"type": error["type"], "loc": [part(item) for item in error["loc"]], "msg": error["msg"]}
+        for error in exc.errors()
+    ]
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
     request_id = _get_request_id(request)
-    body = error_result(422, "validation_error", "The request body or headers are invalid.", {"errors": exc.errors()})
+    details = {"errors": _safe_validation_errors(exc)}
+    body = error_result(422, "validation_error", "The request body or headers are invalid.", details)
     body["request_id"] = request_id
     return JSONResponse(status_code=422, content=body, headers={"X-Request-ID": request_id})
 
