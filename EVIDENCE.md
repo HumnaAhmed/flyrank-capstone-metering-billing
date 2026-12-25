@@ -646,3 +646,194 @@ $ python -m app.worker run --once   (after the lease expired)
     job (status, attempts/max, last_error): [('completed', 2, 3, None)]
     rollup (api_calls, ai_tokens, cost_microusd): [(1, 30, 204)] | alerts: 0
 ```
+
+## Background worker audit fixes (2026-12-25)
+
+Local run on PostgreSQL 18.4 and Python 3.14.0, on throwaway clusters on
+127.0.0.1:55433 at revision `20261225_0006`. No existing database was
+connected to. This section supersedes the figures above; note that the
+`GRANT SELECT ON usage_events` used above to undo a fault would now widen the
+worker's access, so the demonstrations use `INSERT ON usage_rollups` instead.
+
+### Scheduler failure isolation: before and after
+
+The new tests, run against the unchanged worker from commit `44a67d8`:
+
+```text
+E       AssertionError: assert ('pending', 0) == ('completed', 1)
+E
+E         At index 0 diff: 'pending' != 'completed'
+E         Use -v to get more diff
+___________ test_a_failed_schedule_is_retried_at_the_next_interval ____________
+    def test_a_failed_schedule_is_retried_at_the_next_interval(monkeypatch, caplog, scheduling_denied):
+E       AssertionError: tried at 0s and 60s, not on every poll
+E       assert 0 == 2
+E        +  where 0 = len([])
+E        +    where [] = schedule_errors(<_pytest.logging.LogCaptureFixture object at 0x00000241C7F0D590>)
+E       assert 0 == 3
+E        +  where 0 = len([])
+E        +    where [] = <test_worker.Recorder object at 0x00000241C7E8B230>.calls
+FAILED tests/test_worker.py::test_a_queued_job_runs_even_when_scheduling_is_denied
+FAILED tests/test_worker.py::test_a_failed_schedule_is_retried_at_the_next_interval
+FAILED tests/test_worker.py::test_retries_and_the_alert_still_work_while_scheduling_is_denied
+3 failed, 10 passed, 52 deselected, 2 warnings in 14.12s
+```
+
+The same file after the fix:
+
+```text
+65 passed, 2 warnings in 49.68s
+```
+
+### Worker column access: before and after
+
+The new permission tests before migration `0006`:
+
+```text
+FAILED tests/test_worker.py::test_worker_role_cannot_go_beyond_its_job[SELECT * FROM usage_events]
+FAILED tests/test_worker.py::test_worker_role_cannot_go_beyond_its_job[SELECT id FROM usage_events]
+FAILED tests/test_worker.py::test_worker_role_cannot_go_beyond_its_job[SELECT metering_request_id FROM usage_events]
+FAILED tests/test_worker.py::test_worker_role_cannot_go_beyond_its_job[SELECT pricing_version FROM usage_events]
+FAILED tests/test_worker.py::test_worker_role_cannot_go_beyond_its_job[SELECT created_at FROM usage_events]
+FAILED tests/test_worker.py::test_worker_role_cannot_go_beyond_its_job[SELECT tenant_id, metering_request_id FROM usage_e]
+FAILED tests/test_worker.py::test_worker_reads_exactly_the_usage_columns_the_rollup_needs
+7 failed, 19 passed, 47 deselected, 2 warnings in 7.51s
+```
+
+Upgrading a populated database from `0004` and from `0005` to `0006` left row
+checksums, `meterflow_app` / `meterflow_billing` / `PUBLIC` grants, existing
+policies and RLS flags identical. For the worker, table-wide `SELECT` on
+`usage_events` went from true to false, leaving `tenant_id`, `usage_type`,
+`quantity`, `input_tokens`, `cached_input_tokens`, `output_tokens`,
+`reasoning_tokens`, `cost_microusd` and `occurred_at`.
+
+### Automated tests
+
+**529 passed, 0 failed, 0 skipped**, 2 dependency deprecation warnings.
+
+| File | Tests |
+|---|---:|
+| `tests/test_worker.py` | 83 |
+| `tests/test_demo_seed.py` (new) | 14 |
+| `tests/test_webhook_hardening.py` | 180 |
+| `tests/test_phase3.py` | 119 |
+| `tests/test_error_handling.py`, `..._db.py` | 61 |
+| `tests/test_pricing.py` | 36 |
+| `tests/test_phase4.py` | 20 |
+| `tests/test_phase2.py` | 16 |
+
+The first full run had 1 failure (528 passed), in
+`test_unusable_period_leaves_status_to_the_usual_rules[past_due]`. It is a
+timing flaw in that existing test, present on `main`: `update_at` reads the
+clock on every call, so a second ticking between calls gives the "older" event
+the same timestamp as the newer one. With the module's clock forced to advance
+on each reading, both cases fail every time. The test was left unchanged and the
+full suite passed on rerun.
+
+### Mutation checks
+
+Each was applied temporarily and the files restored by checksum. All 11 were
+caught: scheduler failure blocks processing again; scheduler error swallowed;
+retry disabled; duplicate alert (unique constraint also dropped); claim row lock
+removed; expired lease not recovered; completion despite a failed rollup;
+idle-transaction timeout removed; demo seed creates no usage; rollup listing
+not read-only; one extra column granted to the worker.
+
+### Fresh-install demonstration
+
+The three PowerShell blocks in README were extracted and run unchanged, with
+only the two password placeholders substituted, on a newly initialised server:
+
+```text
+##### success
+server started
+{"month": "2026-11", "simulated": true, "tenant_id": "de300000-0000-4000-8000-000000000001", "api_calls": 3, "ai_tokens": 90, "known_cost_microusd": 612}
+{"month": "2026-11", "enqueued": 1}
+{"tenant_id": "de300000-0000-4000-8000-000000000001", "month": "2026-11", "api_calls": 3, "ai_tokens": 90, "input_tokens": 36, "cached_input_tokens": 0, "output_tokens": 54, "reasoning_tokens": 0, "total_cost_microusd": 612, "known_cost_microusd": 612, "priced_events": 3, "unpriced_events": 0, "computed_at": "2026-12-25T13:25:52Z"}
+##### failure
+{"month": "2026-10", "enqueued": 1}
+2026-12-25 18:26:06,931 ERROR JOB_FAILED_ALERT job_id=5ef71dd3-f029-4b5c-af03-85e31191f8f2 job_type=monthly_usage_rollup tenant_id=de300000-0000-4000-8000-000000000001 period=2026-10-01 attempts=3/3 category=database_error:42501 at=2026-12-25T13:26:06.931865+00:00
+{"job_id": "5ef71dd3-f029-4b5c-af03-85e31191f8f2", "job_type": "monthly_usage_rollup", "tenant_id": "de300000-0000-4000-8000-000000000001", "period_start": "2026-10-01", "attempts": 3, "category": "database_error:42501", "created_at": "2026-12-25 18:26:06.844202+05:00"}
+##### cleanup
+server stopped
+```
+
+### Process demonstrations
+
+Real `python -m app.worker` processes; faults are real grant changes, a table
+lock or a suspended process. Demos A-D (success, retry then success, failure
+with one alert surviving a restart, two workers on one job, killed worker
+recovered after its lease) behaved as before, now with 3 simulated requests:
+3 API calls, 90 tokens, 612 micro-USD. New demos, verbatim:
+
+```text
+=== Demo E2: worker process suspended mid-job (frozen, connection alive; lease 10 s) ===
+$ python -m app.worker enqueue --month 2026-11
+    {"month": "2026-11", "enqueued": 1}
+    [exit 0]
+-- [test control] owner locks usage_events so a running job stays in flight
+-- [test control] worker process 9716 suspended
+    its database session: [('idle in transaction',)]
+-- frozen, holding the job
+    job (status, attempts/max, last_error): [('running', 1, 3, None)]
+    rollup (api_calls, ai_tokens, cost_microusd): [] | alerts: 0
+$ python -m app.worker run --once   (worker 2, immediately)
+    2026-12-25 18:50:15,037 INFO worker_idle processed=0
+    [exit 0]
+    its database session after 12 s: []
+$ python -m app.worker run --once   (worker 2, after the lease)
+    2026-12-25 18:50:28,676 INFO job_claimed job_id=23ca8d0a-4bc8-40e2-9e69-25845c071c41 attempt=2/3
+    2026-12-25 18:50:28,687 INFO job_completed job_id=23ca8d0a-4bc8-40e2-9e69-25845c071c41 attempt=2
+    2026-12-25 18:50:28,689 INFO worker_idle processed=1
+    [exit 0]
+-- taken over
+    job (status, attempts/max, last_error): [('completed', 2, 3, None)]
+    rollup (api_calls, ai_tokens, cost_microusd): [(3, 90, 612)] | alerts: 0
+-- [test control] stale worker resumed; its output:
+    2026-12-25 18:50:10,860 INFO job_claimed job_id=23ca8d0a-4bc8-40e2-9e69-25845c071c41 attempt=1/3
+    2026-12-25 18:50:29,083 WARNING job_error job_id=23ca8d0a-4bc8-40e2-9e69-25845c071c41 category=database_error:no_sqlstate location=repository.py:21 _execute <- repository.py:166 upsert_usage_rollup <- service.py:55 rollup_monthly_usage
+    2026-12-25 18:50:29,240 WARNING job_lease_lost job_id=23ca8d0a-4bc8-40e2-9e69-25845c071c41
+    2026-12-25 18:50:29,246 INFO worker_idle processed=1
+-- after the stale worker finished
+    job (status, attempts/max, last_error): [('completed', 2, 3, None)]
+    rollup (api_calls, ai_tokens, cost_microusd): [(3, 90, 612)] | alerts: 0
+    rollup not rewritten by the stale worker: True
+
+=== Demo F: scheduler failure does not block a queued job (about 70 s) ===
+$ python -m app.worker enqueue --month 2026-11
+    {"month": "2026-11", "enqueued": 1}
+    [exit 0]
+-- [injected fault] owner: REVOKE SELECT (id) ON tenants FROM meterflow_worker
+-- queued job, scheduler broken
+    job (status, attempts/max, last_error): [('completed', 1, 3, None)]
+    rollup (api_calls, ai_tokens, cost_microusd): [(3, 90, 612)] | alerts: 0
+    2026-12-25 18:50:32,565 INFO worker_started
+    2026-12-25 18:50:32,831 ERROR worker_schedule_error type=ProgrammingError category=database_error:42501
+    2026-12-25 18:50:32,855 INFO job_claimed job_id=ca525de1-77cd-4794-ae2d-9f033f251b77 attempt=1/3
+    2026-12-25 18:50:32,870 INFO job_completed job_id=ca525de1-77cd-4794-ae2d-9f033f251b77 attempt=1
+    2026-12-25 18:51:33,337 ERROR worker_schedule_error type=ProgrammingError category=database_error:42501
+-- worker process 19020 terminated after 65 more seconds
+
+=== Demo G: least privilege ===
+$ python -m app.worker enqueue --month 2026-11
+    {"month": "2026-11", "enqueued": 1}
+    [exit 0]
+$ python -m app.worker run --once
+    2026-12-25 18:51:41,577 INFO job_claimed job_id=539ae935-9113-43ea-8bd6-a321260cfbb9 attempt=1/3
+    2026-12-25 18:51:41,599 INFO job_completed job_id=539ae935-9113-43ea-8bd6-a321260cfbb9 attempt=1
+    2026-12-25 18:51:41,603 INFO worker_idle processed=1
+    [exit 0]
+$ python -m app.worker rollups --month 2026-11
+    {"tenant_id": "de300000-0000-4000-8000-000000000001", "month": "2026-11", "api_calls": 3, "ai_tokens": 90, "input_tokens": 36, "cached_input_tokens": 0, "output_tokens": 54, "reasoning_tokens": 0, "total_cost_microusd": 612, "known_cost_microusd": 612, "priced_events": 3, "unpriced_events": 0, "computed_at": "2026-12-25T13:51:41Z"}
+    [exit 0]
+    meterflow_worker   SELECT * FROM usage_events                           denied [42501]
+    meterflow_worker   SELECT metering_request_id FROM usage_events         denied [42501]
+    meterflow_worker   SELECT pricing_version FROM usage_events             denied [42501]
+    meterflow_worker   SELECT key_hash FROM tenant_api_keys                 denied [42501]
+    meterflow_worker   SELECT * FROM subscriptions                          denied [42501]
+    meterflow_worker   UPDATE usage_events SET quantity = 1                 denied [42501]
+    meterflow_worker   SELECT tenant_id, quantity FROM usage_events         allowed, 6 row(s)
+    meterflow_app      SELECT count(*) FROM usage_events                    allowed, [(0,)]
+    meterflow_app      SELECT * FROM usage_rollups                          denied [42501]
+    meterflow_billing  SELECT count(*) FROM usage_events                    denied [42501]
+```

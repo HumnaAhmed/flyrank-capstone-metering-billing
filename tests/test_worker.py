@@ -11,6 +11,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
 import psycopg
@@ -19,8 +20,9 @@ from sqlalchemy import text
 
 from conftest import ADMIN_URL, APP_URL, add_usage, admin_database, local_env, provision_tenant
 
-from app.config import settings
+from app import worker as worker_cli
 from app.jobs import db as worker_database
+from app.jobs.config import worker_settings
 from app.jobs.repository import JobRepository
 from app.jobs.service import (
     CLOSE_GRACE,
@@ -60,8 +62,8 @@ def query(sql: str, params: tuple = (), url: str = ADMIN_URL) -> list[tuple]:
 
 
 @pytest.fixture(autouse=True)
-def worker_settings(monkeypatch):
-    monkeypatch.setattr(settings, "worker_database_url", WORKER_URL)
+def use_worker_database(monkeypatch):
+    monkeypatch.setattr(worker_settings, "worker_database_url", WORKER_URL)
 
 
 def make_tenant(name: str = "Tenant") -> uuid.UUID:
@@ -410,12 +412,12 @@ def test_a_real_database_error_is_recorded_by_sqlstate_and_recovers():
     make_tenant()
     jobs = service()
     jobs.enqueue(MONTH)
-    query("REVOKE SELECT ON usage_events FROM meterflow_worker")
+    query("REVOKE INSERT ON usage_rollups FROM meterflow_worker")
     try:
         assert jobs.run_next() is True
         assert (job()["status"], job()["last_error"]) == ("retrying", "database_error:42501")
     finally:
-        query("GRANT SELECT ON usage_events TO meterflow_worker")
+        query("GRANT INSERT ON usage_rollups TO meterflow_worker")
     make_due()
     assert jobs.run_next() is True
     assert job()["status"] == "completed"
@@ -537,6 +539,12 @@ def test_worker_role_is_unprivileged():
         "INSERT INTO usage_events (id) VALUES (gen_random_uuid())",
         "UPDATE usage_events SET quantity = 1",
         "DELETE FROM usage_events",
+        "SELECT * FROM usage_events",
+        "SELECT id FROM usage_events",
+        "SELECT metering_request_id FROM usage_events",
+        "SELECT pricing_version FROM usage_events",
+        "SELECT created_at FROM usage_events",
+        "SELECT tenant_id, metering_request_id FROM usage_events",
         "SELECT * FROM subscriptions",
         "UPDATE subscriptions SET status = 'active'",
         "SELECT name FROM tenants",
@@ -570,12 +578,288 @@ def test_other_runtime_roles_cannot_touch_job_tables(table, role):
         denied(url, sql)
 
 
+ROLLUP_COLUMNS = {
+    "tenant_id", "occurred_at", "usage_type", "quantity", "input_tokens",
+    "cached_input_tokens", "output_tokens", "reasoning_tokens", "cost_microusd",
+}
+
+
+def test_worker_reads_exactly_the_usage_columns_the_rollup_needs():
+    granted = query(
+        "SELECT attname FROM pg_attribute WHERE attrelid = 'usage_events'::regclass"
+        " AND attnum > 0 AND NOT attisdropped"
+        " AND has_column_privilege('meterflow_worker', attrelid, attnum, 'SELECT')"
+    )
+    assert {name for (name,) in granted} == ROLLUP_COLUMNS
+    assert query("SELECT has_table_privilege('meterflow_worker', 'usage_events', 'SELECT')") == [(False,)]
+    assert query(f"SELECT {', '.join(sorted(ROLLUP_COLUMNS))} FROM usage_events", url=WORKER_URL) == []
+
+
+def test_public_has_no_table_privileges():
+    assert query(
+        "SELECT table_name FROM information_schema.role_table_grants"
+        " WHERE grantee = 'PUBLIC' AND table_schema = 'public'"
+    ) == []
+
+
 def test_the_app_role_still_sees_no_tenant_data_without_a_context():
     add_usage(make_tenant(), "api_call", 1)
     assert query("SELECT count(*) FROM usage_events", url=APP_URL) == [(0,)]
 
 
 def test_the_worker_refuses_to_run_as_another_role(monkeypatch):
-    monkeypatch.setattr(settings, "worker_database_url", "postgresql+psycopg://" + plain(APP_URL)[13:])
+    monkeypatch.setattr(worker_settings, "worker_database_url", "postgresql+psycopg://" + plain(APP_URL)[13:])
     with pytest.raises(RuntimeError, match="meterflow_worker"):
         service().run_next()
+
+
+# The continuous loop: scheduling and processing fail independently
+
+
+def run_loop(monkeypatch, jobs: JobService, cycles: int, on_sleep=None) -> None:
+    """Drive the real run_forever on a fake clock, then stop it as Ctrl+C would."""
+    clock, sleeps = [0.0], [0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+        sleeps[0] += 1
+        if on_sleep:
+            on_sleep(sleeps[0])
+        if sleeps[0] >= cycles:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(worker_cli, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    with pytest.raises(KeyboardInterrupt):
+        worker_cli.run_forever(jobs)
+
+
+@pytest.fixture
+def scheduling_denied():
+    """Break only the scheduler: it reads tenants.id, job processing does not."""
+
+    def restore():
+        query("GRANT SELECT (id) ON tenants TO meterflow_worker")
+
+    def revoke():
+        query("REVOKE SELECT (id) ON tenants FROM meterflow_worker")
+
+    yield SimpleNamespace(revoke=revoke, restore=restore)
+    restore()
+
+
+def schedule_errors(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("worker_schedule_error")]
+
+
+def test_a_queued_job_runs_even_when_scheduling_is_denied(monkeypatch, caplog, scheduling_denied):
+    make_tenant()
+    jobs = service()
+    jobs.enqueue(MONTH)
+    scheduling_denied.revoke()
+
+    run_loop(monkeypatch, jobs, cycles=3)
+
+    assert (job()["status"], job()["attempts"]) == ("completed", 1)
+    assert len(rollups()) == 1 and alerts() == []
+    [error] = schedule_errors(caplog)
+    assert "category=database_error:42501" in error
+    for leaked in ("permission denied", "INSERT", "tenants", "postgresql"):
+        assert leaked not in caplog.text
+
+
+def test_a_failed_schedule_is_retried_at_the_next_interval(monkeypatch, caplog, scheduling_denied):
+    make_tenant()
+    scheduling_denied.revoke()
+
+    def restore_after_80_seconds(sleeps):
+        if sleeps == 40:
+            scheduling_denied.restore()
+
+    run_loop(monkeypatch, service(), cycles=100, on_sleep=restore_after_80_seconds)
+
+    assert len(schedule_errors(caplog)) == 2, "tried at 0s and 60s, not on every poll"
+    assert (job()["status"], job()["period_start"]) == ("completed", MONTH)
+
+
+def test_retries_and_the_alert_still_work_while_scheduling_is_denied(monkeypatch, scheduling_denied):
+    make_tenant()
+    handler = Recorder(failures=99)
+    jobs = service(handler, retry_base_seconds=0)
+    jobs.enqueue(MONTH)
+    scheduling_denied.revoke()
+
+    run_loop(monkeypatch, jobs, cycles=3)
+
+    assert len(handler.calls) == 3
+    assert (job()["status"], job()["attempts"]) == ("failed", 3)
+    assert [a[1:] for a in alerts()] == [(3, "unexpected_error:ConnectionError")]
+
+
+def test_an_unreachable_database_completes_nothing_and_the_loop_keeps_trying(monkeypatch, caplog):
+    make_tenant()
+    service().enqueue(MONTH)
+    monkeypatch.setattr(
+        worker_settings,
+        "worker_database_url",
+        "postgresql+psycopg://meterflow_worker:not-a-real-password@127.0.0.1:1/x_test?connect_timeout=2",
+    )
+
+    run_loop(monkeypatch, service(), cycles=3)
+
+    assert (job()["status"], job()["attempts"]) == ("pending", 0)
+    assert rollups() == [] and alerts() == []
+    assert len([r for r in caplog.records if r.getMessage().startswith("worker_database_error")]) == 3
+    assert "not-a-real-password" not in caplog.text
+
+
+def test_a_connection_lost_mid_job_is_not_reported_as_completed():
+    make_tenant()
+
+    def lose_connection(repository, claimed):
+        rollup_monthly_usage(repository, claimed)
+        repository.db.execute(text("SELECT pg_terminate_backend(pg_backend_pid())"))
+
+    jobs = service(lose_connection)
+    jobs.enqueue(MONTH)
+    assert jobs.run_next() is True
+    assert job()["status"] == "retrying" and job()["completed_at"] is None
+    assert rollups() == []
+
+
+class StubJobs:
+    def __init__(self, enqueue=None, run_next=None):
+        self.errors = {"enqueue": enqueue, "run_next": run_next}
+
+    def enqueue(self, month):
+        if self.errors["enqueue"]:
+            raise self.errors["enqueue"]
+        return 0
+
+    def run_next(self):
+        if self.errors["run_next"]:
+            raise self.errors["run_next"]
+        return False
+
+
+@pytest.mark.parametrize("step", ["enqueue", "run_next"])
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit, RuntimeError])
+def test_shutdown_and_programming_errors_are_not_swallowed(step, error):
+    with pytest.raises(error):
+        worker_cli.run_forever(StubJobs(**{step: error()}))
+
+
+def test_ctrl_c_stops_the_run_command_cleanly(monkeypatch):
+    def interrupted(jobs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(worker_cli, "run_forever", interrupted)
+    assert worker_cli.main(["run"]) == 0
+
+
+# A frozen worker
+
+
+def test_a_frozen_worker_loses_its_lock_and_cannot_overwrite_the_new_result(monkeypatch):
+    make_tenant()
+    monkeypatch.setattr(worker_settings, "worker_lease_seconds", 1)
+    worker_database._session_factory.cache_clear()
+    started, release = threading.Event(), threading.Event()
+
+    def frozen(repository, claimed):
+        started.set()  # Now idle inside its transaction, holding the row lock.
+        assert release.wait(30)
+        rollup_monthly_usage(repository, claimed)
+
+    jobs = service(frozen, lease_seconds=1)
+    jobs.enqueue(MONTH)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(jobs.run_next)
+            assert started.wait(10)
+            deadline = time.monotonic() + 20
+            while not service().run_next():
+                assert time.monotonic() < deadline
+                time.sleep(0.2)
+            computed = query("SELECT computed_at FROM usage_rollups")
+            release.set()
+            assert first.result(timeout=20) is True
+    finally:
+        release.set()
+        worker_database._session_factory.cache_clear()
+    assert (job()["status"], job()["attempts"], job()["last_error"]) == ("completed", 2, None)
+    assert query("SELECT computed_at FROM usage_rollups") == computed
+    assert alerts() == []
+
+
+# Reading stored rollups
+
+
+def listed_rollups(*args: str) -> list[dict]:
+    done = cli("rollups", *args)
+    assert done.returncode == 0, done.stderr
+    return [json.loads(line) for line in done.stdout.splitlines()]
+
+
+def stored_state() -> str:
+    return str([query(f"SELECT xmin, * FROM {t} ORDER BY 2") for t in ("background_jobs", "job_alerts", "usage_rollups")])
+
+
+def test_rollups_lists_every_tenant_and_marks_unknown_cost():
+    priced, unpriced = make_tenant("A"), make_tenant("B")
+    add_usage(priced, "api_call", 2, occurred_at=MONTH_START)
+    add_usage(priced, "ai_token", 30, tokens=(12, 2, 18, 4), cost_microusd=200,
+              pricing_version="v", occurred_at=MONTH_START)
+    add_usage(unpriced, "ai_token", 30, tokens=(30, 0, 0, 0), cost_microusd=50,
+              pricing_version="v", occurred_at=MONTH_START)
+    add_usage(unpriced, "ai_token", 7, occurred_at=MONTH_START)
+    jobs = service()
+    jobs.enqueue(MONTH)
+    while jobs.run_next():
+        pass
+    before = stored_state()
+
+    rows = {row["tenant_id"]: row for row in listed_rollups("--month", f"{MONTH:%Y-%m}")}
+
+    assert set(rows) == {str(priced), str(unpriced)}
+    first, second = rows[str(priced)], rows[str(unpriced)]
+    assert (first["month"], first["api_calls"], first["ai_tokens"]) == (f"{MONTH:%Y-%m}", 2, 30)
+    assert (first["total_cost_microusd"], first["known_cost_microusd"], first["unpriced_events"]) == (200, 200, 0)
+    assert (second["total_cost_microusd"], second["known_cost_microusd"], second["unpriced_events"]) == (None, 50, 1)
+    assert first["computed_at"].endswith("Z")
+    assert stored_state() == before
+
+
+def test_rollups_for_a_month_without_any_is_empty_and_writes_nothing():
+    make_tenant()
+    before = stored_state()
+    assert listed_rollups("--month", "2001-01") == []
+    assert listed_rollups() == []
+    assert stored_state() == before
+
+
+@pytest.mark.parametrize("month", ["2026-13", "november", "2026-11-01", "1 OR 1=1"])
+def test_rollups_rejects_an_invalid_month(month):
+    done = cli("rollups", "--month", month)
+    assert done.returncode == 2 and "expected YYYY-MM" in done.stderr and done.stdout == ""
+
+
+def test_the_rollup_listing_runs_in_a_read_only_transaction():
+    with worker_database.worker_db() as db:
+        JobRepository(db).rollups(MONTH)
+        assert db.execute(text("SHOW transaction_read_only")).scalar_one() == "on"
+
+
+# Worker settings stay out of the API
+
+
+@pytest.mark.parametrize(("module", "starts"), [("app.main", True), ("app.worker", False)])
+def test_a_bad_worker_setting_stops_the_worker_but_not_the_api(module, starts):
+    done = subprocess.run(
+        [sys.executable, "-c", f"import {module}"],
+        cwd=ROOT,
+        env={**os.environ, "DATABASE_URL": APP_URL, "WORKER_MAX_ATTEMPTS": "0"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (done.returncode == 0) is starts, done.stderr

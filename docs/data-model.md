@@ -195,7 +195,7 @@ as an integer when known and `null` for events recorded without pricing;
 rendering a decimal dollar string is presentation only and must not introduce
 float-based accounting.
 
-## Background job tables (migration `20261225_0005`)
+## Background job tables (migrations `20261225_0005`, `20261225_0006`)
 
 - `background_jobs`: type, tenant, month, status (`pending`, `running`,
   `retrying`, `completed`, `failed`), attempts and limit, next run time, lease
@@ -205,5 +205,7 @@ float-based accounting.
 - `usage_rollups`: per tenant and month totals, primary key (tenant, month).
 
 All three have row-level security with access for `meterflow_worker` only. That
-role also reads `tenants.id` and `usage_events` across tenants, and can write no
-billing or metering table.
+role also reads, across tenants, `tenants.id` and these `usage_events` columns:
+`tenant_id`, `occurred_at`, `usage_type`, `quantity`, `input_tokens`,
+`cached_input_tokens`, `output_tokens`, `reasoning_tokens`, `cost_microusd`.
+It can write no billing or metering table.

@@ -7,7 +7,7 @@ from functools import lru_cache
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.config import settings
+from app.jobs.config import worker_settings
 
 WORKER_ROLE = "meterflow_worker"
 
@@ -22,9 +22,16 @@ def _session_factory(url: str) -> sessionmaker:
         with dbapi_connection.cursor() as cursor:
             cursor.execute("SELECT current_user")
             user = cursor.fetchone()[0]
-        dbapi_connection.rollback()
-        if user != WORKER_ROLE:
-            raise RuntimeError(f"WORKER_DATABASE_URL must connect as {WORKER_ROLE}.")
+            if user != WORKER_ROLE:
+                raise RuntimeError(f"WORKER_DATABASE_URL must connect as {WORKER_ROLE}.")
+            # A frozen worker sits idle inside its transaction, holding the job's
+            # row lock. The server ends that session after one lease, so another
+            # worker can take over. Time spent running a statement does not count.
+            cursor.execute(
+                "SELECT set_config('idle_in_transaction_session_timeout', %s, false)",
+                (f"{int(worker_settings.worker_lease_seconds * 1000)}ms",),
+            )
+        dbapi_connection.commit()  # a rollback would undo the setting
 
     return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, class_=Session)
 
@@ -32,9 +39,9 @@ def _session_factory(url: str) -> sessionmaker:
 @contextmanager
 def worker_db() -> Iterator[Session]:
     """One session, closed (and so rolled back if uncommitted) on exit."""
-    if not settings.worker_database_url:
+    if not worker_settings.worker_database_url:
         raise RuntimeError("WORKER_DATABASE_URL must be set to run the worker.")
-    db = _session_factory(settings.worker_database_url)()
+    db = _session_factory(worker_settings.worker_database_url)()
     try:
         yield db
     finally:

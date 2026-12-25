@@ -160,7 +160,8 @@ class JobRepository:
     ) -> None:
         """Total one tenant's month in a single statement (one snapshot).
 
-        Matches GET /usage: unpriced events are counted, never treated as free.
+        Counts and known cost follow GET /usage: unpriced events are counted,
+        never treated as free. Pricing versions are not stored.
         """
         self._execute(
             """
@@ -200,6 +201,26 @@ class JobRepository:
         )
 
     # Inspection
+
+    def rollups(self, period_start: date) -> list:
+        """Every tenant's stored totals for one month, for an operator."""
+        self._execute("SET TRANSACTION READ ONLY")
+        return list(
+            self._execute(
+                """
+                SELECT tenant_id, to_char(period_start, 'YYYY-MM') AS month, api_calls,
+                       ai_tokens, input_tokens, cached_input_tokens, output_tokens,
+                       reasoning_tokens,
+                       CASE WHEN unpriced_events = 0 THEN known_cost_microusd END
+                           AS total_cost_microusd,
+                       known_cost_microusd, priced_events, unpriced_events,
+                       to_char(computed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                           AS computed_at
+                FROM usage_rollups WHERE period_start = :period_start ORDER BY tenant_id
+                """,
+                period_start=period_start,
+            ).mappings()
+        )
 
     def jobs(self) -> list:
         return list(

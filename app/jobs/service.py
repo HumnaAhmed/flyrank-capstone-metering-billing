@@ -64,7 +64,7 @@ def _location(exc: Exception) -> str:
     )
 
 
-def _category(exc: Exception) -> str:
+def error_category(exc: Exception) -> str:
     """A description that cannot carry SQL, parameters, URLs or payloads."""
     if isinstance(exc, DBAPIError):
         sqlstate = getattr(exc.orig, "sqlstate", None)
@@ -132,9 +132,9 @@ class JobService:
             # Not swallowed: it is logged, stored on the job and, when attempts
             # run out, raised as an alert. The message is left out on purpose.
             logger.warning(
-                "job_error job_id=%s category=%s location=%s", job["id"], _category(exc), _location(exc)
+                "job_error job_id=%s category=%s location=%s", job["id"], error_category(exc), _location(exc)
             )
-            self._record_failure(job, _category(exc))
+            self._record_failure(job, error_category(exc))
         else:
             logger.info("job_completed job_id=%s attempt=%s", job["id"], job["attempts"])
 
@@ -182,6 +182,10 @@ class JobService:
     def jobs(self) -> list:
         with worker_db() as db:
             return JobRepository(db).jobs()
+
+    def rollups(self, period_start: date) -> list:
+        with worker_db() as db:
+            return JobRepository(db).rollups(period_start.replace(day=1))
 
     def alerts(self) -> list:
         with worker_db() as db:

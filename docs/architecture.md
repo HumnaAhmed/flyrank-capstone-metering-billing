@@ -31,20 +31,43 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Enqueue[enqueue command or running worker] --> Jobs[(background_jobs)]
-    Jobs -->|claim: SKIP LOCKED + lease| Worker[python -m app.worker<br/>role meterflow_worker]
-    Usage[(usage_events)] -->|read only| Worker
-    Worker -->|success, one transaction| Rollups[(usage_rollups)]
-    Worker -->|error, attempts left: backoff| Jobs
-    Worker -->|attempts exhausted, one transaction| Alerts[(job_alerts)]
-    Worker -->|ERROR JOB_FAILED_ALERT| Log[process log]
-    Operator[operator: status, alerts] --> Alerts
+    Client[API client] --> API[FastAPI request path<br/>role meterflow_app]
+    API -->|writes usage| Usage[(usage_events)]
+
+    subgraph Worker process: python -m app.worker, role meterflow_worker
+        Scheduler[scheduler<br/>previous month, every 60 s]
+        Processor[job processor]
+    end
+
+    Scheduler -->|enqueue| Jobs[(background_jobs<br/>durable queue)]
+    Operator[operator CLI] -->|enqueue a month| Jobs
+    Jobs -->|claim: SKIP LOCKED + lease| Processor
+    Usage -->|every tenant, 9 columns, read only| Processor
+    Processor -->|success, one transaction| Rollups[(usage_rollups)]
+    Processor -->|error, attempts left: backoff| Jobs
+    Processor -->|attempts exhausted, one transaction| Alerts[(job_alerts)]
+    Processor -->|ERROR JOB_FAILED_ALERT| Log[process log]
+    Operator -->|status, rollups, alerts| Jobs & Rollups & Alerts
 ```
+
+The API never runs jobs and does not depend on the worker. The scheduler and the
+processor fail independently: a database error while scheduling is logged and
+queued jobs are still processed.
 
 Claiming commits first, so a running attempt is visible and counted. The
 work transaction then locks the job, checks it still holds the lease, writes
-the rollup and marks the job `completed` together. A crashed worker's job is
-reclaimed when its lease expires.
+the rollup and marks the job `completed` together. A dead worker's job is
+reclaimed when its lease expires; a frozen one loses its idle transaction after
+one lease.
+
+**Cross-tenant boundary.** One worker totals every tenant and cannot establish
+a tenant context, so the tenant policies show it nothing. An additional
+`SELECT`-only policy (`worker_usage_read`) gives it every tenant's usage rows,
+and column grants limit what it sees in them to the nine columns it totals.
+RLS stays on, the role has no `BYPASSRLS`, and it can write no billing or
+metering table. The remaining risk: whoever holds the worker credential can
+read all tenants' usage quantities, costs and times, and can alter job, alert
+and rollup rows. Treat it as an operator credential.
 
 Phase 4 cost path: `/generate` computes the event cost with the pure pricing
 calculator inside the same transaction that reserves the idempotency key,
