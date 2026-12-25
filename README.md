@@ -4,6 +4,7 @@ A tenant-aware FastAPI usage metering and billing backend backed by PostgreSQL.
 It implements `POST /generate`, `GET /usage`, `GET /plans`,
 `POST /billing/checkout`, and `POST /webhooks/stripe`.
 AI-token cost is calculated in integer micro-USD at pinned rates (see "Cost and pricing").
+A separate background worker totals each closed month per tenant (see "Background worker").
 
 **Stripe status.** The Stripe Python SDK is integrated, but it has only been
 exercised against a mock provider, a replaced SDK HTTP client, and locally
@@ -37,6 +38,11 @@ Copy the template and replace every placeholder locally. Never commit `.env`.
 | `STRIPE_WEBHOOK_SECRET` | Webhook | Signing secret used to verify `Stripe-Signature`. |
 | `STRIPE_PRO_PRICE_ID` | Checkout and webhook | The only price that can grant Pro. |
 | `STRIPE_SUCCESS_URL`, `STRIPE_CANCEL_URL` | Checkout | Browser return URLs. Returning changes no plan. |
+| `WORKER_DATABASE_URL` | `python -m app.worker` only | Connection as `meterflow_worker`. Any other role is refused. |
+| `WORKER_MAX_ATTEMPTS` | Worker | Total attempts per job, 1-10 (default 3); stored on the job when it is queued. |
+| `WORKER_RETRY_BASE_SECONDS` | Worker | First retry delay, doubled each time (default 5). |
+| `WORKER_LEASE_SECONDS`, `WORKER_POLL_SECONDS` | Worker | Crash-recovery lease (60) and idle wait (2). |
+| `METERFLOW_TEST_WORKER_URL` | Worker tests only | `meterflow_worker` connection to the same test database. Worker tests are skipped without it. |
 
 All `STRIPE_*` settings and `BILLING_DATABASE_URL` are optional at startup.
 Billing endpoints answer `503` until they are configured.
@@ -91,8 +97,14 @@ this README, source control, or a committed script). Then update
 4. `20261220_0004_price_support` adds `subscriptions.price_supported`
    (default true). It is forward-only.
 
-As with `meterflow_app`, set a password for `meterflow_billing` yourself after
-migrating, then put it in `BILLING_DATABASE_URL`.
+5. `20261225_0005_background_jobs` adds `background_jobs`, `job_alerts`,
+   `usage_rollups` and the `meterflow_worker` role. Existing tables and data are
+   not changed. It is forward-only: `alembic downgrade` refuses, because it
+   would discard job history, alerts and rollups.
+
+As with `meterflow_app`, set a password for `meterflow_billing` and
+`meterflow_worker` yourself after migrating, then put them in
+`BILLING_DATABASE_URL` and `WORKER_DATABASE_URL`.
 
 ## Seed data
 
@@ -226,6 +238,59 @@ State rules (see `app/billing/service.py`):
   unsupported price still blocks immediately. The mock provider holds no state,
   so under `mock` such a conflict stays unresolved.
 
+## Background worker
+
+**Job:** `monthly_usage_rollup`. For one tenant and one closed UTC month it
+totals the usage events (API calls, token classes, known cost, priced and
+unpriced counts) into `usage_rollups`, giving a stored record of past months
+off the request path. It calls no external service, changes no subscription,
+quota or usage event, and creates no invoice or charge.
+
+```text
+enqueue (CLI, or the running worker for last month)
+   -> background_jobs: pending
+   -> claimed (FOR UPDATE SKIP LOCKED, lease): running
+        success            -> completed  (rollup and state commit together)
+        error, attempts left -> retrying -> running
+        error, none left     -> failed + one job_alerts row + ERROR log
+```
+
+```powershell
+# WORKER_DATABASE_URL must be set (.env or the environment).
+py -m app.worker run                        # continuous; queues last month itself
+py -m app.worker enqueue --month 2026-11    # queue one closed month
+py -m app.worker run --once                 # run everything due, then exit
+py -m app.worker status                     # jobs, one JSON object per line
+py -m app.worker alerts                     # permanent failures
+```
+
+- **Retries.** Three attempts in total by default; the delay after attempt *n*
+  is `WORKER_RETRY_BASE_SECONDS x 2^(n-1)` (5 s, then 10 s). For production use
+  a base of 60 s or more and a lease of 300 s.
+- **Permanent input errors** (a month that is not closed, with a one-hour grace)
+  are refused at enqueue, or fail on the first attempt without retries.
+- **Alerts.** A job becomes `failed` in the same transaction that writes its
+  alert. The alert and the `JOB_FAILED_ALERT` log line hold identifiers,
+  attempt count, a failure category (such as `database_error:42501`) and time,
+  never exception messages.
+- **Restarts and crashes.** Jobs live in PostgreSQL. A job held by a dead worker
+  is taken again after its lease expires; the lost attempt still counts.
+- **Concurrency.** Several workers may run. A job is unique per type, tenant and
+  month, so queuing it twice does nothing.
+
+**Safe local demonstration** (a disposable database only): queue a month, run
+`REVOKE SELECT ON usage_events FROM meterflow_worker;` as the database owner,
+start the worker and watch the retries and the alert. Restore access with
+`GRANT SELECT ON usage_events TO meterflow_worker;`. Nothing is mocked: the
+database, the error and the worker are real.
+
+**Limits.** Nothing sends the alert anywhere (no email or chat): read the log or
+run `alerts`. The worker does not start with the API; you run it. A `failed`
+job stays failed; to run it again, a database owner deletes its
+`background_jobs` row (this also deletes the alert) and queues it again.
+Rollups cover tenants that exist when queued, are not exposed by the API and are
+not recomputed once completed.
+
 ## Cost and pricing
 
 AI-token cost is calculated in integer micro-USD (1,000,000 micro-USD = $1)
@@ -341,6 +406,7 @@ py -m alembic upgrade head
 $env:METERFLOW_TEST_ADMIN_URL = 'postgresql://<test-owner>@127.0.0.1:5432/meterflow_test'
 $env:METERFLOW_TEST_APP_URL = 'postgresql+psycopg://meterflow_app:<app-password>@127.0.0.1:5432/meterflow_test'
 $env:METERFLOW_TEST_BILLING_URL = 'postgresql+psycopg://meterflow_billing:<billing-password>@127.0.0.1:5432/meterflow_test'
+$env:METERFLOW_TEST_WORKER_URL = 'postgresql+psycopg://meterflow_worker:<worker-password>@127.0.0.1:5432/meterflow_test'
 py -m pytest -v
 ```
 
@@ -367,8 +433,8 @@ no Stripe credentials are needed.
   requests could exceed it by a small margin.
 - Delayed payment methods (`checkout.session.async_payment_succeeded`),
   `invoice.*` events, refunds, and plan changes are not handled.
-- Events are processed inside the webhook request; there is no background
-  worker or retry queue of our own.
+- Webhook events are processed inside the webhook request; the background
+  worker does not process them, and Stripe's redelivery is their retry.
 - A deferred event that never matches a checkout stays stored.
 - If saving a created Session fails, a payment for it is not recognised
   (`unknown_session`) and needs manual reconciliation.

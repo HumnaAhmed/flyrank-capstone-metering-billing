@@ -486,3 +486,163 @@ also printed psycopg `ResourceWarning`s ("connection was deleted while still
 open"). Python hides these by default. They are not resolved.
 
 Real Stripe Checkout and webhook delivery remain unverified.
+
+## Background job, retries and failure alert (2026-12-25)
+
+Brief, shared requirement 3. Local run: PostgreSQL 18.4, a disposable cluster on
+127.0.0.1:55433, Python 3.14.0. The existing PostgreSQL service was not used.
+
+### Automated tests
+
+`python -m pytest` (with all four `METERFLOW_TEST_*_URL` variables), at Alembic
+revision `20261225_0005`: **485 passed, 0 failed, 0 skipped**, 2
+dependency deprecation warnings.
+
+| File | Tests |
+|---|---:|
+| `tests/test_worker.py` (new) | 53 |
+| `tests/test_webhook_hardening.py` | 180 |
+| `tests/test_phase3.py` | 119 |
+| `tests/test_error_handling.py`, `..._db.py` | 61 |
+| `tests/test_pricing.py` | 36 |
+| `tests/test_phase4.py` | 20 |
+| `tests/test_phase2.py` | 16 |
+
+Upgrading a populated database from `0004` to `0005` left row checksums and the
+`meterflow_app` / `meterflow_billing` grants identical; `alembic downgrade -1`
+refused.
+
+### Mutation checks
+
+Each was applied temporarily, the worker tests run, and the file restored byte
+for byte. All 9 were caught: retry disabled; maximum attempts ignored; duplicate
+alert inserted (unique constraint also dropped); row lock removed from the
+claim; expired lease not recovered; exception swallowed; job completed despite
+failure; lease fencing removed; failure committed before its alert.
+
+### Demonstrations
+
+Real `python -m app.worker` processes against a real database. No Stripe or
+other external service is involved, so nothing is mocked. Failures are forced
+by revoking a real grant, and demo D holds a table lock so that a job stays in
+flight long enough to observe.
+
+```text
+=== Demo A: success ===
+$ python -m app.worker enqueue --month 2026-11
+    {"month": "2026-11", "enqueued": 1}
+    [exit 0]
+$ python -m app.worker enqueue --month 2026-11   (duplicate)
+    {"month": "2026-11", "enqueued": 0}
+    [exit 0]
+-- queued
+    job (status, attempts/max, last_error): [('pending', 0, 3, None)]
+    rollup (api_calls, ai_tokens, cost_microusd): [] | alerts: 0
+$ python -m app.worker run --once
+    2026-12-25 17:42:13,826 INFO job_claimed job_id=52f9c34e-5508-4ed1-9122-b1b781a04533 attempt=1/3
+    2026-12-25 17:42:13,838 INFO job_completed job_id=52f9c34e-5508-4ed1-9122-b1b781a04533 attempt=1
+    2026-12-25 17:42:13,840 INFO worker_idle processed=1
+    [exit 0]
+-- after one run
+    job (status, attempts/max, last_error): [('completed', 1, 3, None)]
+    rollup (api_calls, ai_tokens, cost_microusd): [(1, 30, 204)] | alerts: 0
+
+=== Demo B: transient failure, then success (base delay 5 s) ===
+$ python -m app.worker enqueue --month 2026-11
+    {"month": "2026-11", "enqueued": 1}
+    [exit 0]
+-- [injected fault] owner: REVOKE SELECT ON usage_events FROM meterflow_worker
+$ python -m app.worker run --once
+    2026-12-25 17:42:17,701 INFO job_claimed job_id=3d48e92d-5f66-4fe0-a32f-cc59256ed60c attempt=1/3
+    2026-12-25 17:42:17,728 WARNING job_error job_id=3d48e92d-5f66-4fe0-a32f-cc59256ed60c category=database_error:42501 location=repository.py:21 _execute <- repository.py:165 upsert_usage_rollup <- service.py:55 rollup_monthly_usage
+    2026-12-25 17:42:17,735 WARNING job_retry_scheduled job_id=3d48e92d-5f66-4fe0-a32f-cc59256ed60c attempt=1/3 category=database_error:42501 delay_seconds=5.0
+    2026-12-25 17:42:17,740 INFO worker_idle processed=1
+    [exit 0]
+-- after attempt 1
+    job (status, attempts/max, last_error): [('retrying', 1, 3, 'database_error:42501')]
+    rollup (api_calls, ai_tokens, cost_microusd): [] | alerts: 0
+$ python -m app.worker run --once   (immediately: retry not due yet)
+    2026-12-25 17:42:19,484 INFO worker_idle processed=0
+    [exit 0]
+-- [fault removed] owner: GRANT SELECT ON usage_events TO meterflow_worker
+$ python -m app.worker run --once   (after 5.5 s)
+    2026-12-25 17:42:26,555 INFO job_claimed job_id=3d48e92d-5f66-4fe0-a32f-cc59256ed60c attempt=2/3
+    2026-12-25 17:42:26,564 INFO job_completed job_id=3d48e92d-5f66-4fe0-a32f-cc59256ed60c attempt=2
+    2026-12-25 17:42:26,568 INFO worker_idle processed=1
+    [exit 0]
+-- after attempt 2
+    job (status, attempts/max, last_error): [('completed', 2, 3, None)]
+    rollup (api_calls, ai_tokens, cost_microusd): [(1, 30, 204)] | alerts: 0
+
+=== Demo C: permanent failure and durable alert (base delay 2 s) ===
+$ python -m app.worker enqueue --month 2026-11
+    {"month": "2026-11", "enqueued": 1}
+    [exit 0]
+-- [injected fault] owner: REVOKE SELECT ON usage_events FROM meterflow_worker
+$ python -m app.worker run      (continuous, WORKER_RETRY_BASE_SECONDS=2)
+    2026-12-25 17:42:29,846 INFO worker_started
+    2026-12-25 17:42:30,130 INFO job_claimed job_id=dc1a97e9-c1bf-486f-b332-12f1684903ac attempt=1/3
+    2026-12-25 17:42:30,144 WARNING job_error job_id=dc1a97e9-c1bf-486f-b332-12f1684903ac category=database_error:42501 location=repository.py:21 _execute <- repository.py:165 upsert_usage_rollup <- service.py:55 rollup_monthly_usage
+    2026-12-25 17:42:30,147 WARNING job_retry_scheduled job_id=dc1a97e9-c1bf-486f-b332-12f1684903ac attempt=1/3 category=database_error:42501 delay_seconds=2.0
+    2026-12-25 17:42:32,182 INFO job_claimed job_id=dc1a97e9-c1bf-486f-b332-12f1684903ac attempt=2/3
+    2026-12-25 17:42:32,189 WARNING job_error job_id=dc1a97e9-c1bf-486f-b332-12f1684903ac category=database_error:42501 location=repository.py:21 _execute <- repository.py:165 upsert_usage_rollup <- service.py:55 rollup_monthly_usage
+    2026-12-25 17:42:32,192 WARNING job_retry_scheduled job_id=dc1a97e9-c1bf-486f-b332-12f1684903ac attempt=2/3 category=database_error:42501 delay_seconds=4.0
+    2026-12-25 17:42:36,309 INFO job_claimed job_id=dc1a97e9-c1bf-486f-b332-12f1684903ac attempt=3/3
+    2026-12-25 17:42:36,317 WARNING job_error job_id=dc1a97e9-c1bf-486f-b332-12f1684903ac category=database_error:42501 location=repository.py:21 _execute <- repository.py:165 upsert_usage_rollup <- service.py:55 rollup_monthly_usage
+    2026-12-25 17:42:36,399 ERROR JOB_FAILED_ALERT job_id=dc1a97e9-c1bf-486f-b332-12f1684903ac job_type=monthly_usage_rollup tenant_id=e857503e-7d5a-4a99-b76b-1bcca640509a period=2026-11-01 attempts=3/3 category=database_error:42501 at=2026-12-25T12:42:36.399184+00:00
+-- worker process 2512 terminated
+-- after termination
+    job (status, attempts/max, last_error): [('failed', 3, 3, 'database_error:42501')]
+    rollup (api_calls, ai_tokens, cost_microusd): [] | alerts: 1
+$ python -m app.worker alerts
+    {"job_id": "dc1a97e9-c1bf-486f-b332-12f1684903ac", "job_type": "monthly_usage_rollup", "tenant_id": "e857503e-7d5a-4a99-b76b-1bcca640509a", "period_start": "2026-11-01", "attempts": 3, "category": "database_error:42501", "created_at": "2026-12-25 17:42:36.318058+05:00"}
+    [exit 0]
+-- [fault removed] owner: GRANT SELECT ON usage_events TO meterflow_worker
+$ python -m app.worker run --once   (restarted worker)
+    2026-12-25 17:42:42,983 INFO worker_idle processed=0
+    [exit 0]
+$ python -m app.worker alerts   (after restart)
+    {"job_id": "dc1a97e9-c1bf-486f-b332-12f1684903ac", "job_type": "monthly_usage_rollup", "tenant_id": "e857503e-7d5a-4a99-b76b-1bcca640509a", "period_start": "2026-11-01", "attempts": 3, "category": "database_error:42501", "created_at": "2026-12-25 17:42:36.318058+05:00"}
+    [exit 0]
+-- after restart: still failed, not retried
+    job (status, attempts/max, last_error): [('failed', 3, 3, 'database_error:42501')]
+    rollup (api_calls, ai_tokens, cost_microusd): [] | alerts: 1
+
+=== Demo D1: two workers, one job ===
+$ python -m app.worker enqueue --month 2026-11
+    {"month": "2026-11", "enqueued": 1}
+    [exit 0]
+-- [test control] owner locks usage_events so a running job stays in flight
+$ python -m app.worker run --once   (worker 2, while worker 1 holds the job)
+    2026-12-25 17:42:49,801 INFO worker_idle processed=0
+    [exit 0]
+-- lock released; worker 1 output:
+    2026-12-25 17:42:48,234 INFO job_claimed job_id=427b21bf-9d01-46f1-93f8-f2bf606a642c attempt=1/3
+    2026-12-25 17:42:49,955 INFO job_completed job_id=427b21bf-9d01-46f1-93f8-f2bf606a642c attempt=1
+    2026-12-25 17:42:49,960 INFO worker_idle processed=1
+-- after both workers
+    job (status, attempts/max, last_error): [('completed', 1, 3, None)]
+    rollup (api_calls, ai_tokens, cost_microusd): [(1, 30, 204)] | alerts: 0
+
+=== Demo D2: worker killed mid-job, recovered after the lease (10 s) ===
+$ python -m app.worker enqueue --month 2026-11
+    {"month": "2026-11", "enqueued": 1}
+    [exit 0]
+-- [test control] owner locks usage_events so a running job stays in flight
+    2026-12-25 17:42:53,527 INFO job_claimed job_id=273c6f07-a339-4e6d-b1aa-9b391c7f0f3b attempt=1/3
+-- worker process 13760 killed while executing
+-- right after the crash
+    job (status, attempts/max, last_error): [('running', 1, 3, None)]
+    rollup (api_calls, ai_tokens, cost_microusd): [] | alerts: 0
+$ python -m app.worker run --once   (before the lease expires)
+    2026-12-25 17:42:57,554 INFO worker_idle processed=0
+    [exit 0]
+$ python -m app.worker run --once   (after the lease expired)
+    2026-12-25 17:43:05,132 INFO job_claimed job_id=273c6f07-a339-4e6d-b1aa-9b391c7f0f3b attempt=2/3
+    2026-12-25 17:43:05,159 INFO job_completed job_id=273c6f07-a339-4e6d-b1aa-9b391c7f0f3b attempt=2
+    2026-12-25 17:43:05,166 INFO worker_idle processed=1
+    [exit 0]
+-- recovered
+    job (status, attempts/max, last_error): [('completed', 2, 3, None)]
+    rollup (api_calls, ai_tokens, cost_microusd): [(1, 30, 204)] | alerts: 0
+```

@@ -68,5 +68,6 @@ and a mock adapter are the documented fallback. See [architecture](docs/architec
 **Project status.** Phase 1 design and Phase 2 core metering are implemented.
 Phase 3 adds Stripe Checkout creation and signed webhook synchronisation,
 verified only with a mock provider and locally signed events, not against real
-Stripe. Webhooks are processed synchronously; the background worker described
-above was not built. Phase 4 adds pinned-rate cost calculation and monthly cost totals in `/usage`.
+Stripe. Webhooks are processed synchronously, not by a worker as first
+designed; the background worker (`python -m app.worker`) instead produces
+monthly usage rollups with bounded retries and failure alerts. Phase 4 adds pinned-rate cost calculation and monthly cost totals in `/usage`.

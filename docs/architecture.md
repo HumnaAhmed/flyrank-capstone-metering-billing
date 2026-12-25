@@ -3,10 +3,11 @@
 ## Components and request flow
 
 MeterFlow is one deployable FastAPI application and one PostgreSQL database,
-not a set of microservices. Stripe webhooks are processed inside the request;
-the background worker proposed in Phase 1 was not built. The application uses
-two database roles: `meterflow_app` for tenant traffic and `meterflow_billing`,
-used only by `app/billing/`, for subscription writes.
+not a set of microservices. Stripe webhooks are processed inside the request.
+A second process from the same code, `python -m app.worker`, runs background
+jobs from a PostgreSQL table. There are three runtime database roles:
+`meterflow_app` for tenant traffic, `meterflow_billing` (only `app/billing/`)
+for subscription writes, and `meterflow_worker` (only `app/jobs/`) for jobs.
 
 ```mermaid
 flowchart LR
@@ -25,6 +26,25 @@ flowchart LR
     Billing --> BillingDB[Billing repository as meterflow_billing]
     BillingDB --> DB
 ```
+
+## Background job, retries and alert
+
+```mermaid
+flowchart LR
+    Enqueue[enqueue command or running worker] --> Jobs[(background_jobs)]
+    Jobs -->|claim: SKIP LOCKED + lease| Worker[python -m app.worker<br/>role meterflow_worker]
+    Usage[(usage_events)] -->|read only| Worker
+    Worker -->|success, one transaction| Rollups[(usage_rollups)]
+    Worker -->|error, attempts left: backoff| Jobs
+    Worker -->|attempts exhausted, one transaction| Alerts[(job_alerts)]
+    Worker -->|ERROR JOB_FAILED_ALERT| Log[process log]
+    Operator[operator: status, alerts] --> Alerts
+```
+
+Claiming commits first, so a running attempt is visible and counted. The
+work transaction then locks the job, checks it still holds the lease, writes
+the rollup and marks the job `completed` together. A crashed worker's job is
+reclaimed when its lease expires.
 
 Phase 4 cost path: `/generate` computes the event cost with the pure pricing
 calculator inside the same transaction that reserves the idempotency key,
@@ -94,7 +114,7 @@ predicates provide an additional isolation layer.
 Webhooks are processed synchronously: signature verification, then one
 transaction that records the event ID, takes an advisory lock on the Stripe
 subscription ID, and applies the change. A failure rolls everything back and
-Stripe redelivers. The background worker proposed in Phase 1 was not built.
+Stripe redelivers. The background worker does not process webhooks.
 
 `app/billing/` holds the provider interface, mock and SDK adapters, event
 parsing, and the only code that connects as `meterflow_billing`. Everything

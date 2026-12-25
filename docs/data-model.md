@@ -194,3 +194,16 @@ All known money remains integer storage. API responses expose `cost_microusd`
 as an integer when known and `null` for events recorded without pricing;
 rendering a decimal dollar string is presentation only and must not introduce
 float-based accounting.
+
+## Background job tables (migration `20261225_0005`)
+
+- `background_jobs`: type, tenant, month, status (`pending`, `running`,
+  `retrying`, `completed`, `failed`), attempts and limit, next run time, lease
+  token and expiry, failure category. Unique on (type, tenant, month); partial
+  indexes on due jobs and on leases.
+- `job_alerts`: one row per permanently failed job (unique `job_id`).
+- `usage_rollups`: per tenant and month totals, primary key (tenant, month).
+
+All three have row-level security with access for `meterflow_worker` only. That
+role also reads `tenants.id` and `usage_events` across tenants, and can write no
+billing or metering table.
