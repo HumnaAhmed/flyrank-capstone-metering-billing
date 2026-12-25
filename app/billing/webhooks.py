@@ -1,11 +1,14 @@
 """Webhook signature verification and parsing into plain, minimal values."""
 
 import json
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import stripe
+
+from app.models import StripeWebhookEvent
 
 CHECKOUT_COMPLETED = "checkout.session.completed"
 SUBSCRIPTION_UPDATED = "customer.subscription.updated"
@@ -20,6 +23,14 @@ SIGNATURE_TOLERANCE_SECONDS = 300
 # 60 s covers ordinary clock drift between Stripe and this server; Stripe
 # publishes no figure, so this is our own choice.
 MAX_FUTURE_SKEW_SECONDS = 60
+
+# Levels of objects/arrays accepted, counting the event itself. Stripe events
+# use about ten, and the parser's own limit varies with the interpreter.
+MAX_JSON_DEPTH = 100
+MAX_TEXT_LENGTH = 255
+MAX_EVENT_TYPE_LENGTH = StripeWebhookEvent.__table__.c.event_type.type.length
+# PostgreSQL stores neither NUL nor surrogate code points, in text or in jsonb.
+_UNSTORABLE = re.compile(r"[\x00\ud800-\udfff]")
 
 
 class InvalidSignature(Exception):
@@ -45,11 +56,15 @@ def verify_and_parse(
 ) -> Event:
     """Check the SDK signature over the raw bytes, then parse those same bytes.
 
+    Only the SDK's signature check is used: `construct_event` would also build
+    SDK objects recursively, which deeply nested JSON overflows.
     The SDK's verification is authoritative. The future-timestamp check only
     narrows it, and runs on a header the SDK has already accepted.
     """
     try:
-        stripe.Webhook.construct_event(payload, signature, secret, SIGNATURE_TOLERANCE_SECONDS)
+        stripe.WebhookSignature.verify_header(
+            payload, signature, secret, SIGNATURE_TOLERANCE_SECONDS
+        )
     except stripe.SignatureVerificationError as exc:
         raise InvalidSignature() from exc
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -58,10 +73,17 @@ def verify_and_parse(
         raise InvalidSignature()
 
     try:
-        raw = json.loads(payload)
-        if raw["livemode"] is not False:
+        raw = json.loads(payload.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise MalformedEvent() from exc
+    if _nested_too_deeply(raw):
+        raise MalformedEvent()
+
+    try:
+        # Thin (v2) notifications are a different shape; the SDK refuses them too.
+        if raw["livemode"] is not False or raw.get("object") == "v2.core.event":
             raise MalformedEvent()
-        event_type = _text(raw["type"])
+        event_type = _text(raw["type"], MAX_EVENT_TYPE_LENGTH)
         obj = raw["data"]["object"]
         object_id = _optional_text(obj.get("id"))
         data: dict = {}
@@ -91,6 +113,19 @@ def verify_and_parse(
         raise MalformedEvent() from exc
 
 
+def _nested_too_deeply(value) -> bool:
+    """Walk level by level (no recursion), stopping at the depth limit."""
+    level = [value]
+    for _ in range(MAX_JSON_DEPTH):
+        level = [
+            child
+            for node in level
+            if isinstance(node, (dict, list))
+            for child in (node.values() if isinstance(node, dict) else node)
+        ]
+    return any(isinstance(node, (dict, list)) for node in level)
+
+
 def _signature_timestamp(header: str | None) -> int:
     """The first t= value, which is the one the SDK signs and checks."""
     try:
@@ -111,7 +146,7 @@ def parse_subscription(obj: dict) -> dict:
     # Current API versions put the period on the item; older ones on the subscription.
     start = first.get("current_period_start") or obj.get("current_period_start")
     end = first.get("current_period_end") or obj.get("current_period_end")
-    if not (isinstance(start, int) and isinstance(end, int) and end > start):
+    if not (_is_timestamp(start) and _is_timestamp(end) and end > start):
         start = end = None
     return {
         "id": _text(obj["id"]),
@@ -123,8 +158,20 @@ def parse_subscription(obj: dict) -> dict:
     }
 
 
-def _text(value) -> str:
-    if not isinstance(value, str) or not 0 < len(value) <= 255:
+def _is_timestamp(value) -> bool:
+    """An integer that can become a datetime when the period is stored."""
+    if not isinstance(value, int):
+        return False
+    try:
+        datetime.fromtimestamp(value, timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return False
+    return True
+
+
+def _text(value, max_length: int = MAX_TEXT_LENGTH) -> str:
+    """A non-empty string that fits its column and that PostgreSQL can store."""
+    if not isinstance(value, str) or not 0 < len(value) <= max_length or _UNSTORABLE.search(value):
         raise MalformedEvent()
     return value
 

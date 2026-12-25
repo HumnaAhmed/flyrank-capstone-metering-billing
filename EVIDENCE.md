@@ -410,3 +410,79 @@ This does not show that no input can cause a 500. Known and not fixed: a
 **validly signed** webhook still returns 500, storing nothing, for very deeply
 nested JSON, a NUL or lone surrogate in a stored field, or an event type over
 120 characters.
+
+## Signed webhooks with unacceptable input return 400 (2026-12-24)
+
+This addresses the signed-webhook `500`s listed as not fixed in the section
+above. All events were signed locally with a random test secret. No Stripe
+account, Checkout or webhook delivery was involved.
+
+Causes on `main`:
+
+- Deep nesting: the SDK's `construct_event` verifies, then builds SDK objects
+  recursively (`RecursionError`, from about 500 nested objects).
+- NUL, lone surrogate, or an event type over 120 characters: reached the
+  database insert (`DataError`, `UnicodeEncodeError`).
+- A billing period outside the datetime range: `OverflowError`. In an update
+  that arrived before checkout completion it was stored as deferred, and then
+  made the completion itself fail with `500` on replay.
+
+Executed on a disposable PostgreSQL 18.4 cluster (Python 3.14.0, FastAPI
+0.162.0, stripe 17.2.0, Pydantic 2.14.2, SQLAlchemy 2.1.10):
+
+```text
+python -m pytest tests/test_webhook_hardening.py
+before the fix: 61 failed, 86 passed
+after the fix:  147 passed
+python -m pytest -v     (new database migrated from empty to 20261220_0004)
+collected 399 items
+399 passed, 2 warnings in 321.68s
+```
+
+399 = the earlier 252 and 147 webhook tests. The warnings are the same two
+dependency deprecations. A local run; a later one is recorded below.
+
+Real uvicorn servers running `main` and the fixed code got the same 39 signed,
+unsigned and oversized requests: `main` returned `500` for 20, the fix for none.
+Rejected requests changed no event, checkout or subscription row.
+
+This does not show that no input can cause a `500`.
+
+### Stored billing period preserved (2026-12-24, later run)
+
+33 database tests were added after the run above: an update with a missing,
+`null`, wrong-type or out-of-range period leaves the stored period and applies
+the status by the usual rules; a later valid update corrects it; a canceled
+subscription stays canceled; a failure mid-update changes nothing. No
+application code changed. On a new disposable PostgreSQL 18.4 cluster:
+
+```text
+python -m pytest tests/test_webhook_hardening.py    180 passed
+python -m pytest tests/test_phase3.py               119 passed
+python -m pytest -v                                 432 passed, 2 warnings in 320.89s
+```
+
+432 = 399 + 33. With the stored period deliberately cleared by an in-memory
+fault, 21 of the 33 failed (the preservation and rollback tests). This is the
+latest full result, from a local run.
+
+### Mutation checks, known leniency and open observations (2026-12-24)
+
+Mutation checks were run on the same application code, before the 33 tests
+above were added. Each protection was removed or broken in turn; its targeted
+tests passed on unmodified code, failed with it, and the file was restored
+byte for byte. All 10 were caught: `RecursionError` handling, the depth limit,
+the NUL and surrogate check, the event type limit, the billing period range
+check, the thin-event refusal, signature-before-parsing, the signature check,
+database errors staying `500`, and duplicate detection. An earlier attempt at
+these runs overlapped the computer sleeping and hit connection timeouts; it is
+not counted.
+
+Known and unchanged from `main`: `created` is converted with `int()`, so a
+numeric string, decimal or boolean is accepted (`true` becomes a 1970 time).
+
+Observed and not investigated: the 432-test run, started with `-W default`,
+also printed psycopg `ResourceWarning`s ("connection was deleted while still
+open"). Python hides these by default. They are not resolved.
+
+Real Stripe Checkout and webhook delivery remain unverified.

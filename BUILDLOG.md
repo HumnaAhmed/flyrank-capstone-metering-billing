@@ -184,3 +184,18 @@ Found by a Claude Code audit, fixed with Claude Code.
 - `python -m pytest -v` on a new disposable PostgreSQL 18 cluster: 252 passed.
 - Still open, outside this fix: some validly signed but abnormal webhook
   payloads return 500 (deep nesting, NUL or lone surrogate, very long type).
+
+## Fix: 500 on signed but unacceptable webhooks (2026-12-24)
+
+Fixed with Claude Code.
+
+- Cause: parsed values were checked for type and length 255 only, and the SDK's
+  `construct_event` was used for verification although it also parses.
+- Earlier work missed it: webhook tests used well-formed values.
+- Fix (`app/billing/webhooks.py`): verify with the SDK's signature check, then
+  parse once; limit nesting to 100 levels; refuse NUL and surrogates; limit the
+  event type to its column; ignore billing periods that are not timestamps.
+- Found while testing: an out-of-range period in an early update blocked the
+  later checkout completion.
+- `python -m pytest -v`: 399 passed. After 33 more billing-period tests (no
+  application change): 432 passed.
