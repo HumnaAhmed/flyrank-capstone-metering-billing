@@ -199,3 +199,50 @@ Fixed with Claude Code.
   later checkout completion.
 - `python -m pytest -v`: 399 passed. After 33 more billing-period tests (no
   application change): 432 passed.
+
+## Background job with retries and failure alert (2026-12-25)
+
+Implemented with Claude Code; closes shared requirement 3 of the brief.
+
+- Job: a monthly usage rollup per tenant. It is slow/bulk work that fits off the
+  request path, needs no external provider and changes no billing state.
+- Rejected: reconciling Checkout sessions that failed to save. The remote ID is
+  lost, the provider interface has no lookup and the mock keeps no state across
+  processes, so it could only be demonstrated by inventing Stripe behaviour.
+- PostgreSQL queue (`FOR UPDATE SKIP LOCKED`, lease and token); no new
+  dependency. A new least-privilege role rather than widening existing ones.
+  The migration is forward-only.
+- Problems found while building: a database error logged about 100 lines of
+  library stack (now one line of project locations); a demo script that did not
+  read a worker's output pipe blocked that worker and left it running until it
+  was stopped by process ID.
+- Result: 485 passed, 0 failed, 0 skipped. Details are in `EVIDENCE.md`.
+- Limits: the alert is stored and logged, not sent anywhere; the worker is not
+  started by the API; a failed job needs a database owner to requeue it.
+
+## Background worker audit fixes (2026-12-25)
+
+Implemented with Claude Code, from a pre-push audit of commit `44a67d8`.
+
+| Finding | Root cause | Fix |
+|---|---|---|
+| A failing scheduler blocked queued jobs | Scheduling and processing shared one `try`, scheduling first | Scheduling has its own error boundary and log line |
+| README demo did nothing on a fresh install | No tenant or usage existed, and no password step | Guarded `scripts/demo_seed.py` and a run-as-written PowerShell procedure |
+| Worker could read every `usage_events` column | `0005` granted table-level `SELECT` | New migration `0006` grants nine columns |
+| Nothing read the rollups | No command | Read-only `rollups` command |
+| A frozen worker could hold a job forever | Idle transactions had no time limit | `idle_in_transaction_session_timeout` of one lease on worker connections |
+| A bad worker setting stopped the API | Worker fields were in the shared settings | Moved to `app/jobs/config.py` |
+
+- `0005` was not edited. It was never pushed or merged, but it could not be
+  confirmed that no kept database had applied it, so the change is forward-only
+  in `0006`.
+- Scheduling only the previous month is kept and documented. The brief requires
+  background execution, not catch-up scheduling.
+- Security check: the worker has no superuser, `BYPASSRLS`, membership or
+  ownership. It still reads all tenants' usage rows by design; see
+  `docs/architecture.md`.
+- Result: 529 passed, 0 failed, 0 skipped, after one failure in an existing
+  timing-sensitive webhook test (details in `EVIDENCE.md`).
+- Still open: alerts are not delivered anywhere; only the previous month is
+  scheduled; a lost network connection was not tested; that webhook test is
+  still timing-sensitive.

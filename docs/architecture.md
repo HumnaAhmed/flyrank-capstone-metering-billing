@@ -3,10 +3,11 @@
 ## Components and request flow
 
 MeterFlow is one deployable FastAPI application and one PostgreSQL database,
-not a set of microservices. Stripe webhooks are processed inside the request;
-the background worker proposed in Phase 1 was not built. The application uses
-two database roles: `meterflow_app` for tenant traffic and `meterflow_billing`,
-used only by `app/billing/`, for subscription writes.
+not a set of microservices. Stripe webhooks are processed inside the request.
+A second process from the same code, `python -m app.worker`, runs background
+jobs from a PostgreSQL table. There are three runtime database roles:
+`meterflow_app` for tenant traffic, `meterflow_billing` (only `app/billing/`)
+for subscription writes, and `meterflow_worker` (only `app/jobs/`) for jobs.
 
 ```mermaid
 flowchart LR
@@ -25,6 +26,48 @@ flowchart LR
     Billing --> BillingDB[Billing repository as meterflow_billing]
     BillingDB --> DB
 ```
+
+## Background job, retries and alert
+
+```mermaid
+flowchart LR
+    Client[API client] --> API[FastAPI request path<br/>role meterflow_app]
+    API -->|writes usage| Usage[(usage_events)]
+
+    subgraph Worker process: python -m app.worker, role meterflow_worker
+        Scheduler[scheduler<br/>previous month, every 60 s]
+        Processor[job processor]
+    end
+
+    Scheduler -->|enqueue| Jobs[(background_jobs<br/>durable queue)]
+    Operator[operator CLI] -->|enqueue a month| Jobs
+    Jobs -->|claim: SKIP LOCKED + lease| Processor
+    Usage -->|every tenant, 9 columns, read only| Processor
+    Processor -->|success, one transaction| Rollups[(usage_rollups)]
+    Processor -->|error, attempts left: backoff| Jobs
+    Processor -->|attempts exhausted, one transaction| Alerts[(job_alerts)]
+    Processor -->|ERROR JOB_FAILED_ALERT| Log[process log]
+    Operator -->|status, rollups, alerts| Jobs & Rollups & Alerts
+```
+
+The API never runs jobs and does not depend on the worker. The scheduler and the
+processor fail independently: a database error while scheduling is logged and
+queued jobs are still processed.
+
+Claiming commits first, so a running attempt is visible and counted. The
+work transaction then locks the job, checks it still holds the lease, writes
+the rollup and marks the job `completed` together. A dead worker's job is
+reclaimed when its lease expires; a frozen one loses its idle transaction after
+one lease.
+
+**Cross-tenant boundary.** One worker totals every tenant and cannot establish
+a tenant context, so the tenant policies show it nothing. An additional
+`SELECT`-only policy (`worker_usage_read`) gives it every tenant's usage rows,
+and column grants limit what it sees in them to the nine columns it totals.
+RLS stays on, the role has no `BYPASSRLS`, and it can write no billing or
+metering table. The remaining risk: whoever holds the worker credential can
+read all tenants' usage quantities, costs and times, and can alter job, alert
+and rollup rows. Treat it as an operator credential.
 
 Phase 4 cost path: `/generate` computes the event cost with the pure pricing
 calculator inside the same transaction that reserves the idempotency key,
@@ -94,7 +137,7 @@ predicates provide an additional isolation layer.
 Webhooks are processed synchronously: signature verification, then one
 transaction that records the event ID, takes an advisory lock on the Stripe
 subscription ID, and applies the change. A failure rolls everything back and
-Stripe redelivers. The background worker proposed in Phase 1 was not built.
+Stripe redelivers. The background worker does not process webhooks.
 
 `app/billing/` holds the provider interface, mock and SDK adapters, event
 parsing, and the only code that connects as `meterflow_billing`. Everything
