@@ -1,9 +1,14 @@
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
+import pytest
+from fastapi.testclient import TestClient
 
 from conftest import ADMIN_URL, APP_URL, add_usage, auth, provision_tenant
+
+from app.main import app
 
 
 def event_counts(tenant_id: uuid.UUID) -> tuple[int, int]:
@@ -197,6 +202,46 @@ def test_concurrent_duplicate_requests_create_one_pair(client):
     assert sorted(response.status_code for response in responses) == [200, 200]
     assert responses[0].json() == responses[1].json()
     assert event_counts(tenant_id) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("keys", "expected_statuses"),
+    [(("first-key", "second-key"), [200, 429]), (("same-key", "same-key"), [200, 200])],
+    ids=["different-keys", "same-key"],
+)
+def test_overlapping_requests_for_the_last_unit_use_it_once(keys, expected_statuses):
+    """Both requests are held inside their transactions at the same time.
+
+    Each TestClient runs its own event loop, so the two requests reach
+    PostgreSQL together on separate connections. Blocking inserts into
+    usage_events until both wait on a lock forces them to overlap; without the
+    subscription row lock, both would have read 999 used and both succeeded.
+    """
+    raw_key, _, tenant_id = provision_tenant("Overlap")
+    add_usage(tenant_id, "api_call", 999)
+
+    def send(key):
+        return TestClient(app).post(
+            "/generate", headers={**auth(raw_key), "Idempotency-Key": key}, json={"prompt": "Same prompt"}
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with psycopg.connect(ADMIN_URL) as gate:
+            gate.execute("LOCK TABLE usage_events IN EXCLUSIVE MODE")
+            futures = [pool.submit(send, key) for key in keys]
+            deadline = time.monotonic() + 20
+            with psycopg.connect(ADMIN_URL, autocommit=True) as watcher:
+                while watcher.execute("SELECT COUNT(DISTINCT pid) FROM pg_locks WHERE NOT granted").fetchone()[0] < 2:
+                    assert time.monotonic() < deadline, "the two requests never overlapped"
+                    time.sleep(0.02)
+        responses = [future.result(timeout=30) for future in futures]
+
+    assert sorted(response.status_code for response in responses) == expected_statuses
+    assert event_sums(tenant_id) == (1000, 30)
+    # The seeded event plus exactly one api_call and one ai_token event.
+    assert event_counts(tenant_id) == (2, 1)
+    if keys[0] == keys[1]:
+        assert responses[0].json() == responses[1].json()
 
 
 def test_unexpected_error_returns_500_with_request_id_and_no_internals(monkeypatch):

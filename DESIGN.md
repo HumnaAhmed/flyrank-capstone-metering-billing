@@ -40,9 +40,31 @@ unique constraint on `(request_id, usage_type)`. Replays with the same body
 return the stored result; reuse with a different body returns 409. Quota checks,
 events, and the saved response commit together.
 
-The singular `MeterService.record(tenant, usage_type, quantity,
-idempotency_key)` operation records one type; `/generate` reserves the external
-key once and groups both event types in one transaction.
+`MeteringService.generate` does this for `/generate`: it reserves the client's
+key once and writes both events in one transaction. (The brief's sketch names a
+`MeterService.record` operation; no separate method of that name exists.)
+
+## API surface
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `GET /plans` | none | Plan limits |
+| `POST /generate` | API key, `Idempotency-Key` | The dummy billable action |
+| `GET /usage` | API key | This month's used, limit and cost |
+| `POST /billing/checkout` | API key | Start a test-mode Pro Checkout |
+| `POST /webhooks/stripe` | Stripe signature | Apply subscription events |
+
+## Layers
+
+HTTP routes (`app/main.py`) validate and authenticate; services
+(`app/services.py`, `app/billing/service.py`, `app/jobs/service.py`) own the
+rules and transactions; repositories run the queries; PostgreSQL constraints and
+row-level security are the last boundary.
+
+## One explicit non-goal
+
+No invoicing: MeterFlow reports usage and cost but never bills, prorates or
+charges overage. Other non-goals are in [decisions](docs/decisions.md).
 
 ## Cost and boundaries
 
@@ -58,9 +80,9 @@ cost 0, because no separate API-call price was specified. Events recorded before
 pricing existed keep an unknown (`null`) cost and are never repriced; a total
 that includes one is `null`, not zero. No AI provider is called.
 
-The system is a layered FastAPI application backed by PostgreSQL and SQLAlchemy,
-with a background worker to retry and process verified Stripe webhooks. Stripe
-will be test-mode only; if account access is unavailable, local signed fixtures
+The system is a layered FastAPI application backed by PostgreSQL and SQLAlchemy.
+Stripe webhooks are processed inside the request; a background worker produces
+monthly usage rollups. Stripe is test-mode only; if account access is unavailable, local signed fixtures
 and a mock adapter are the documented fallback. See [architecture](docs/architecture.md),
 [API contract](docs/api-contract.md), [data model](docs/data-model.md), and
 [decisions](docs/decisions.md) for details.

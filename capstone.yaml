@@ -6,10 +6,12 @@
 name: meterflow
 description: Multi-tenant LLM usage metering and billing service (FastAPI, PostgreSQL).
 base_url: http://localhost:8000
-# Run after `alembic upgrade head` and after configuring DATABASE_URL (see README).
+# Needs PostgreSQL and the environment variables in .env.example; README
+# "Quick start" shows every step, including the role passwords.
 run: python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-# Plans (free, pro) are seeded by the initial migration; no separate seed script.
-seed: python -m alembic upgrade head
+# Migrations create the plans; the second command creates demo tenants and API
+# keys. It writes only to a local *_demo database named in METERFLOW_DEMO_ADMIN_URL.
+seed: python -m alembic upgrade head && python -m scripts.demo_seed --api --yes
 # Needs a dedicated *_test PostgreSQL database; see README "Integration tests".
 test: python -m pytest -v
 endpoints:
