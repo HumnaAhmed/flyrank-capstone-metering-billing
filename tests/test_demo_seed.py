@@ -1,12 +1,16 @@
-"""The development-only demo seed: its guards, and that its usage rolls up."""
+"""The development-only demo seed: its guards, its API tenants and its worker month."""
+
+import hashlib
 
 import psycopg
 import pytest
 
-from conftest import ADMIN_URL
+from conftest import ADMIN_URL, auth
 
+from app.services import utc_now
 from scripts import demo_seed
-from test_worker import MONTH, MONTH_START, rollups, service
+from app.jobs.config import worker_settings
+from test_worker import MONTH, MONTH_START, WORKER_URL, rollups, service
 
 LOCAL = "postgresql://owner:secret@127.0.0.1:55433/"
 
@@ -36,7 +40,7 @@ def test_the_seed_accepts_a_local_demo_database():
 
 @pytest.mark.parametrize(
     "args",
-    [["--month", "2026-11"], ["--month", "2999-01", "--yes"], ["--month", "soon", "--yes"]],
+    [["--month", "2026-11"], ["--month", "2999-01", "--yes"], ["--month", "soon", "--yes"], ["--api"]],
 )
 def test_the_seed_needs_opt_in_and_a_closed_month(args, monkeypatch, capsys):
     monkeypatch.setenv(demo_seed.URL_VARIABLE, LOCAL + "meterflow_demo")
@@ -44,7 +48,35 @@ def test_the_seed_needs_opt_in_and_a_closed_month(args, monkeypatch, capsys):
     assert capsys.readouterr().err.startswith("refused: ")
 
 
-def test_the_seeded_usage_rolls_up_to_the_figures_the_seed_reports():
+def test_the_api_seed_gives_working_keys_and_a_tenant_at_the_quota_boundary(client):
+    with psycopg.connect(ADMIN_URL) as connection:
+        first = demo_seed.seed_api(connection, utc_now())
+    boundary = auth(first["boundary"]["api_key"])
+
+    def generate(headers, key):
+        return client.post("/generate", headers={**headers, "Idempotency-Key": key}, json={"prompt": "hi"})
+
+    assert generate(auth(first["demo"]["api_key"]), "one").status_code == 200
+    assert generate(boundary, "last").status_code == 200
+    refused = generate(boundary, "over")
+    assert (refused.status_code, refused.json()["error"]["code"]) == (429, "quota_exceeded")
+    usage = client.get("/usage", headers=boundary).json()["usage"]
+    assert (usage["api_calls"]["remaining"], usage["ai_tokens"]["remaining"]) == (0, 0)
+
+    # Running it again issues new keys, keeps the old ones and adds no usage.
+    with psycopg.connect(ADMIN_URL) as connection:
+        second = demo_seed.seed_api(connection, utc_now())
+        stored = connection.execute("SELECT key_hash FROM tenant_api_keys").fetchall()
+    assert second["demo"]["api_key"] != first["demo"]["api_key"]
+    assert client.get("/usage", headers=boundary).json()["usage"] == usage
+    assert client.get("/usage", headers=auth(second["boundary"]["api_key"])).json()["usage"] == usage
+    hashes = {row[0] for row in stored}
+    assert len(hashes) == 4
+    assert hashlib.sha256(first["demo"]["api_key"].encode()).hexdigest() in hashes
+
+
+def test_the_seeded_usage_rolls_up_to_the_figures_the_seed_reports(monkeypatch):
+    monkeypatch.setattr(worker_settings, "worker_database_url", WORKER_URL)
     with psycopg.connect(ADMIN_URL) as connection:
         expected = demo_seed.seed(connection, MONTH_START)
     jobs = service()

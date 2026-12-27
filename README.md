@@ -9,8 +9,46 @@ A separate background worker totals each closed month per tenant (see "Backgroun
 **Stripe status.** The Stripe Python SDK is integrated, but it has only been
 exercised against a mock provider, a replaced SDK HTTP client, and locally
 signed events. No real Stripe account, Checkout page, or webhook delivery has
-been used or verified. FlyRank approved this because Stripe registration is
-unavailable in Pakistan.
+been used or verified. FlyRank's public capstone Q&A permits the SDK with
+mocked/test fixtures where Stripe is unavailable in Pakistan (see
+[the recorded answer](EVIDENCE.md#official-flyrank-approval--stripe-mocktest-fixtures)).
+
+**Documents:** [requirement evidence](EVIDENCE.md) · [design](DESIGN.md) ·
+[architecture](docs/architecture.md) · [API contract](docs/api-contract.md) ·
+[data model](docs/data-model.md) · [decisions](docs/decisions.md) ·
+[build log](BUILDLOG.md)
+
+## Architecture
+
+One FastAPI application and one PostgreSQL database; the background worker is a
+second process from the same code.
+
+```mermaid
+flowchart TB
+    Client[API client] -->|Bearer API key| API[FastAPI routes]
+    Stripe[Stripe test mode or mock provider] -->|signed webhook| Hook[Webhook route<br/>verify signature]
+
+    API --> Auth[API-key authentication<br/>sets tenant context]
+    Auth --> Metering[Metering and usage services<br/>quota, idempotency, integer pricing]
+    Auth --> Checkout[Checkout service]
+    Checkout -->|create session| Stripe
+    Hook --> Sync[Webhook service<br/>deduplicate, sync plan and status]
+
+    Metering -->|role meterflow_app| DB[(PostgreSQL<br/>row-level security per tenant)]
+    Checkout -->|role meterflow_billing| DB
+    Sync -->|role meterflow_billing| DB
+
+    Worker[Worker: python -m app.worker<br/>monthly usage rollup, retries, failure alert] -->|role meterflow_worker| DB
+```
+
+Tenants are isolated by row-level security: the tenant comes only from the
+API-key lookup, never from the request. Stripe has not been contacted in any
+test or demonstration.
+
+## Tech stack
+
+Python 3.11+, FastAPI, Uvicorn, SQLAlchemy 2, psycopg 3, Alembic, PostgreSQL,
+the Stripe Python SDK (test mode) and pytest.
 
 ## Prerequisites
 
@@ -20,6 +58,152 @@ unavailable in Pakistan.
   command-line examples below.
 - PowerShell examples are shown; adapt the environment-variable syntax for
   your shell.
+- Tested with Python 3.14 and PostgreSQL 18 on Windows.
+
+## Quick start: run and try the API
+
+From the repository root, install the requirements (a virtual environment is
+optional):
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+py -m pip install -r requirements.txt
+```
+
+The rest runs in one PowerShell window. It creates a **throwaway PostgreSQL
+server** under `%TEMP%` on port 55433, so no existing database or role is
+touched. Replace `<owner-password>`, `<app-password>` and `<billing-password>`
+with made-up passwords of letters and digits, and adjust `$pg` to your
+PostgreSQL `bin` folder. Ports 55433 and 8000 must be free.
+
+### 1. Create the database, migrate, seed and start the API
+
+<!-- demo:api_setup -->
+```powershell
+$pg = "C:\Program Files\PostgreSQL\18\bin"
+$demo = Join-Path $env:TEMP "meterflow-api-demo"
+if (Test-Path $demo) { throw "Remove $demo first." }
+if (Get-NetTCPConnection -LocalPort 55433,8000 -State Listen -ErrorAction SilentlyContinue) { throw "Port 55433 or 8000 is in use." }
+New-Item -ItemType Directory $demo | Out-Null
+$env:PGPASSWORD = "<owner-password>"
+Set-Content "$demo\pw.txt" $env:PGPASSWORD
+& "$pg\initdb.exe" -D "$demo\data" -U demo_owner --auth=scram-sha-256 --pwfile="$demo\pw.txt" -E UTF8
+& "$pg\pg_ctl.exe" -D "$demo\data" -o "-p 55433 -c listen_addresses=127.0.0.1" -l "$demo\server.log" -w start
+& "$pg\createdb.exe" -h 127.0.0.1 -p 55433 -U demo_owner meterflow_demo
+
+$env:MIGRATION_DATABASE_URL = "postgresql+psycopg://demo_owner:<owner-password>@127.0.0.1:55433/meterflow_demo"
+py -m alembic upgrade head
+& "$pg\psql.exe" -h 127.0.0.1 -p 55433 -U demo_owner -d meterflow_demo -c "ALTER ROLE meterflow_app PASSWORD '<app-password>'" -c "ALTER ROLE meterflow_billing PASSWORD '<billing-password>'"
+
+$env:DATABASE_URL = "postgresql+psycopg://meterflow_app:<app-password>@127.0.0.1:55433/meterflow_demo"
+$env:BILLING_DATABASE_URL = "postgresql+psycopg://meterflow_billing:<billing-password>@127.0.0.1:55433/meterflow_demo"
+$env:STRIPE_PROVIDER = "mock"
+$env:STRIPE_PRO_PRICE_ID = "price_demo_pro"
+$env:STRIPE_SUCCESS_URL = "http://127.0.0.1:8000/billing/success"
+$env:STRIPE_CANCEL_URL = "http://127.0.0.1:8000/billing/cancel"
+$env:STRIPE_WEBHOOK_SECRET = "whsec_" + [guid]::NewGuid().ToString("N")
+
+$env:METERFLOW_DEMO_ADMIN_URL = "postgresql://demo_owner:<owner-password>@127.0.0.1:55433/meterflow_demo"
+$seed = py -m scripts.demo_seed --api --yes | ConvertFrom-Json
+$env:METERFLOW_DEMO_API_KEY = $seed.tenants.demo.api_key
+$env:METERFLOW_DEMO_TENANT_ID = $seed.tenants.demo.tenant_id
+
+$python = py -c "import sys; print(sys.executable)"
+$api = Start-Process $python -ArgumentList "-m uvicorn app.main:app --host 127.0.0.1 --port 8000" -PassThru -NoNewWindow -RedirectStandardOutput "$demo\api.log" -RedirectStandardError "$demo\api.err"
+Start-Sleep -Seconds 5
+```
+
+The seed creates two simulated Free tenants: `demo`, with no usage, and
+`boundary`, one request short of both monthly limits. It prints a new random
+API key for each and stores only the hash. Running it again adds new keys and
+does not reset usage.
+
+### 2. Call the API
+
+<!-- demo:api_calls -->
+```powershell
+function Show-Call($Method, $Path, $Headers = @{}, $Body = $null) {
+  try {
+    $r = Invoke-WebRequest -UseBasicParsing -Method $Method -Uri "http://127.0.0.1:8000$Path" -Headers $Headers -Body $Body -ContentType "application/json"
+    Write-Output "$Method $Path -> $($r.StatusCode) $($r.Content)"
+  } catch {
+    Write-Output "$Method $Path -> $([int]$_.Exception.Response.StatusCode) $($_.ErrorDetails.Message)"
+  }
+}
+$me = @{ Authorization = "Bearer $($seed.tenants.demo.api_key)" }
+$edge = @{ Authorization = "Bearer $($seed.tenants.boundary.api_key)" }
+
+Show-Call GET /plans
+Show-Call GET /usage
+Show-Call POST /generate ($me + @{ "Idempotency-Key" = "demo-1" }) '{"prompt":"hello"}'
+Show-Call POST /generate ($me + @{ "Idempotency-Key" = "demo-1" }) '{"prompt":"hello"}'
+Show-Call POST /generate ($me + @{ "Idempotency-Key" = "demo-1" }) '{"prompt":"different"}'
+Show-Call POST /generate ($me + @{ "Idempotency-Key" = "demo-2" }) '{"prompt":""}'
+Show-Call GET /usage $me
+Show-Call GET /usage $edge
+Show-Call POST /generate ($edge + @{ "Idempotency-Key" = "last-unit" }) '{"prompt":"hello"}'
+Show-Call POST /generate ($edge + @{ "Idempotency-Key" = "one-too-many" }) '{"prompt":"hello"}'
+Show-Call GET /usage $edge
+```
+
+Expected, in order:
+
+| Call | Result |
+|---|---|
+| `GET /plans` | `200`, Free and Pro limits |
+| `GET /usage` without a key | `401 unauthorized` |
+| first `/generate` | `200`, 30 AI tokens, `cost_microusd` 204 |
+| same key, same body | `200`, the identical response; nothing is added |
+| same key, different body | `409 idempotency_conflict` |
+| empty prompt | `422 validation_error` |
+| `/usage` | 1 API call, 30 tokens, cost 204 |
+| boundary `/usage` | 999 of 1,000 calls, 99,970 of 100,000 tokens |
+| the request that reaches the limit exactly | `200` |
+| the next request | `429 quota_exceeded`, with used and limit |
+| boundary `/usage` | 0 remaining |
+
+Interactive API documentation is at <http://127.0.0.1:8000/docs> while the API runs.
+
+### 3. Mock Checkout and signed webhooks
+
+<!-- demo:api_billing -->
+```powershell
+py -m scripts.demo_billing
+```
+
+Expected:
+
+```text
+1. usage before checkout: plan=free ...
+2. mock checkout created: 200 https://checkout.mock.invalid/cs_test_mock_...
+   usage after creating it (unchanged): plan=free ...
+3. signed checkout.session.completed: 202 duplicate=False
+   usage: plan=pro status=active api_limit=100000 token_limit=10000000
+4. same event replayed: 200 duplicate=True
+5. cancellation with a forged signature: 400 invalid_signature
+6. signed subscription.updated past_due: 202 duplicate=False
+   generate is refused: 402 payment_required
+7. signed subscription.updated active: 202 duplicate=False
+   generate works again: 200
+8. signed subscription.deleted: 202 duplicate=False
+   usage: plan=free ...
+```
+
+The script only calls the running API: `POST /billing/checkout`, then events it
+signs with your local `STRIPE_WEBHOOK_SECRET` and posts to
+`/webhooks/stripe`. It never touches the database. **It does not show that real
+Stripe Checkout or webhook delivery works.**
+
+### 4. Clean up
+
+<!-- demo:api_cleanup -->
+```powershell
+Stop-Process -Id $api.Id
+& "$pg\pg_ctl.exe" -D "$demo\data" -m fast -w -t 180 stop
+if ($LASTEXITCODE -eq 0) { Remove-Item -Recurse -Force $demo }
+Remove-Item Env:PGPASSWORD, Env:MIGRATION_DATABASE_URL, Env:DATABASE_URL, Env:BILLING_DATABASE_URL, Env:STRIPE_PROVIDER, Env:STRIPE_PRO_PRICE_ID, Env:STRIPE_SUCCESS_URL, Env:STRIPE_CANCEL_URL, Env:STRIPE_WEBHOOK_SECRET, Env:METERFLOW_DEMO_ADMIN_URL, Env:METERFLOW_DEMO_API_KEY, Env:METERFLOW_DEMO_TENANT_ID -ErrorAction SilentlyContinue
+```
 
 ## Environment variables
 
@@ -43,6 +227,7 @@ Copy the template and replace every placeholder locally. Never commit `.env`.
 | `WORKER_RETRY_BASE_SECONDS` | Worker | First retry delay, doubled each time (default 5). |
 | `WORKER_LEASE_SECONDS`, `WORKER_POLL_SECONDS` | Worker | Crash-recovery lease (60) and idle wait (2). |
 | `METERFLOW_DEMO_ADMIN_URL` | `scripts.demo_seed` only (development) | Owner connection to a local database ending in `_demo`. |
+| `METERFLOW_DEMO_API_KEY`, `METERFLOW_DEMO_TENANT_ID` | `scripts.demo_billing` only (development) | Taken from the seed output. |
 | `METERFLOW_TEST_WORKER_URL` | Worker tests only | `meterflow_worker` connection to the same test database. Worker tests are skipped without it. |
 
 All `STRIPE_*` settings and `BILLING_DATABASE_URL` are optional at startup.
@@ -53,6 +238,8 @@ local `.env` or process environment; do not commit real passwords, connection
 strings, or API keys.
 
 ## Application database setup
+
+For a database you keep, instead of the throwaway server above.
 
 Create the application database first (substitute your local PostgreSQL
 administrator and host as needed):
@@ -113,87 +300,24 @@ As with `meterflow_app`, set a password for `meterflow_billing` and
 
 ## Seed data
 
-There is no separate seed command and no duplicate seed script. The initial
-migration (`alembic/versions/20261214_0001_phase2_core.py`) inserts the two
-plans:
+The initial migration inserts the two plans:
 
 - Free (`00000000-0000-0000-0000-000000000001`): 1,000 API calls and
   100,000 AI tokens per UTC calendar month.
 - Pro (`00000000-0000-0000-0000-000000000002`): 100,000 API calls and
   10,000,000 AI tokens per UTC calendar month.
 
-Do not insert these rows again manually. Tenants, subscriptions, and API keys
-are not seeded by migrations; create a local development tenant as described
-next if you want to call the authenticated endpoints by hand. For the
-background worker alone, see "Fresh-install demonstration" below.
+Demo tenants and API keys come from `scripts.demo_seed`, which only writes to a
+database on this computer whose name ends in `_demo` and needs `--yes`:
 
-## Local development provisioning (development only)
-
-The schema has no tenant-registration endpoint. For local manual testing
-only, create a tenant, a current Free subscription, and an API key with the
-database-owner connection. **Store only the SHA-256 hash of the API key** —
-never insert a plaintext API key, and never commit a raw key, a filled-in
-`.env`, or the scratch script below.
-
-Save this snippet as a temporary local script outside the repository (for
-example under `%TEMP%`), set `DEV_ADMIN_URL` in your own terminal to an owner
-connection string for your **local development** database only, run it, copy
-the printed raw key into your password manager/your current shell session,
-then delete the scratch script:
-
-```python
-import hashlib
-import os
-import secrets
-import uuid
-
-import psycopg
-
-admin_url = os.environ["DEV_ADMIN_URL"]  # e.g. postgresql://<owner>@127.0.0.1:5432/meterflow
-tenant_id = uuid.uuid4()
-subscription_id = uuid.uuid4()
-key_id = uuid.uuid4()
-free_plan_id = "00000000-0000-0000-0000-000000000001"  # seeded by the initial migration
-
-raw_key = "meterflow_dev_" + secrets.token_hex(32)  # printed once below; never stored
-key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
-key_prefix = raw_key[:16]
-
-with psycopg.connect(admin_url) as conn:
-    with conn.cursor() as cur:
-        cur.execute(
-            "INSERT INTO tenants (id, name, status, created_at, updated_at) "
-            "VALUES (%s, %s, 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-            (tenant_id, "Local dev tenant"),
-        )
-        cur.execute(
-            "INSERT INTO subscriptions "
-            "(id, tenant_id, plan_id, status, ended_at, created_at, updated_at) "
-            "VALUES (%s, %s, %s, 'active', NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-            (subscription_id, tenant_id, free_plan_id),
-        )
-        cur.execute(
-            "INSERT INTO tenant_api_keys "
-            "(id, tenant_id, name, key_prefix, key_hash, created_at, revoked_at) "
-            "VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP, NULL)",
-            (key_id, tenant_id, "local-dev", key_prefix, key_hash),
-        )
-    conn.commit()
-
-print("Tenant ID:", tenant_id)
-print("API key (shown once; store it only in your password manager):", raw_key)
+```powershell
+py -m scripts.demo_seed --api --yes              # API demo (Quick start)
+py -m scripts.demo_seed --month 2026-11 --yes    # worker demo
 ```
 
-Notes:
-
-- This mirrors the test helper in `tests/conftest.py` (`provision_tenant`):
-  the database stores `key_prefix` plus the SHA-256 `key_hash` only; the raw
-  key exists only in the terminal output and your own secret store.
-- Run this only against a local development database with an owner
-  connection. Never point it at a shared/production database and never commit
-  `DEV_ADMIN_URL`, the raw key, or the generated values.
-- To revoke the key later, a database owner can set
-  `tenant_api_keys.revoked_at` for that key row.
+The schema has no tenant-registration endpoint; outside these demos a database
+owner provisions tenants. API keys are stored only as SHA-256 hashes and are
+revoked by setting `tenant_api_keys.revoked_at`.
 
 ## Run the application
 
@@ -205,8 +329,7 @@ py -m uvicorn app.main:app --reload
 ```
 
 `GET /plans` is public. `POST /generate` and `GET /usage` require
-`Authorization: Bearer <api_key>` from a provisioned tenant as described
-above; `/generate` also requires an `Idempotency-Key` header.
+`Authorization: Bearer <api_key>` of a tenant; `/generate` also requires an `Idempotency-Key` header.
 
 ## Billing
 
@@ -520,6 +643,18 @@ afterwards reuses that already-migrated test database.
 
 Phase 3 tests sign their events at run time with a randomly generated secret;
 no Stripe credentials are needed.
+
+## Security model
+
+- API keys: random, stored as SHA-256 hashes, sent as bearer tokens.
+- Tenant isolation: row-level security plus tenant predicates in queries; the
+  runtime roles have no superuser or `BYPASSRLS`.
+- Three least-privilege roles: `meterflow_app` (tenant traffic),
+  `meterflow_billing` (subscription changes), `meterflow_worker` (jobs).
+- Webhooks: signature checked over the raw body before any database work;
+  event IDs are unique; live-mode keys and events are refused.
+- Secrets come from the environment or a git-ignored `.env`; errors returned to
+  clients carry no internal detail.
 
 ## Known limitations
 

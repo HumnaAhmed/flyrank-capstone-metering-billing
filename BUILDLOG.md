@@ -246,3 +246,43 @@ Implemented with Claude Code, from a pre-push audit of commit `44a67d8`.
 - Still open: alerts are not delivered anywhere; only the previous month is
   scheduled; a lost network connection was not tested; that webhook test is
   still timing-sensitive.
+
+## Final submission readiness (2026-12-26)
+
+Implemented with Claude Code, from a read-only audit of commit `c93bab7` against
+the original brief. The code, tests and text in this entry were written by the
+AI; the author set the scope and safety rules. No application code under `app/`
+changed.
+
+| Gap | Change |
+|---|---|
+| No architecture diagram in README | Added a Mermaid diagram |
+| No way to create a tenant and API key without writing Python | `scripts.demo_seed --api` |
+| Checkout and webhooks needed code to demonstrate | `scripts/demo_billing.py`, over HTTP only |
+| Evidence was a chronological log | Per-requirement index at the top of `EVIDENCE.md` |
+| Timing-sensitive webhook test | One base time per test instead of reading the clock on each call |
+| No test of two requests overlapping at the quota limit | Added; it fails if the row lock is removed |
+| Design documents named a `MeterService.record` method that does not exist | Corrected |
+
+Where the AI was wrong on the way:
+
+- The first billing demo expected `GET /usage` to refuse a `past_due` tenant.
+  Only `/generate` does; the demo was corrected, not the application.
+- One seed test needed `WORKER_DATABASE_URL`, which the README's test steps did
+  not set. The test now sets it itself.
+- The earlier audit treated `test_concurrent_duplicate_requests_create_one_pair`
+  as concurrency proof. Its two requests share one event loop and the route runs
+  database code on it, so they do not overlap in the database. The new test does.
+
+Result: 539 passed, 0 failed, 0 skipped (2026-12-26).
+
+Still open: the written Stripe mock approval is not in the repository; the
+brief does not say what an API call costs; real Stripe is unverified.
+
+## Stripe mock approval recorded (2026-12-27)
+
+The project author located the official answer in the capstone's public Q&A
+(asked by another intern, Aroosa, about the same Pakistan/Stripe problem) and
+supplied its contents. Claude Code transcribed it into `EVIDENCE.md` and updated
+the README reference; it did not view the portal itself. No code changed. Real
+Stripe is still unverified, and the API-call price question is still open.

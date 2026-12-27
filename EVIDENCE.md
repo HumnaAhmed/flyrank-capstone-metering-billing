@@ -1,5 +1,246 @@
 # MeterFlow Evidence
 
+## Capstone requirement evidence index
+
+One entry for each of the ten boxes in Section 6 of the brief, then the shared
+requirements. Page numbers are the brief's. The historical logs follow this index.
+
+**How the output below was produced (2026-12-26).** The README "Quick start" and
+"Background worker" blocks were run as written, from a clean copy of the project,
+against a new throwaway PostgreSQL 18.4 server on `127.0.0.1:55433` with Python
+3.14.0. Only the password placeholders were substituted. Dependencies were
+already installed; a fresh `pip install` was not exercised. Request IDs are
+shortened and long JSON is trimmed where marked `...`; keys and secrets are
+never shown.
+
+**Reproduce:** README "Quick start" (commands below are named `Q2` for its API
+calls and `Q3` for `py -m scripts.demo_billing`). Tests:
+`py -m pytest -v <file>::<test>` as set up in README "Integration tests".
+Full-suite result for this revision, run once on 2026-12-26
+(`py -m pytest -v -p no:cacheprovider`, Python 3.14.0, PostgreSQL 18.4):
+**539 passed, 0 failed, 0 skipped, 2 dependency deprecation warnings, 444.92 s.**
+By group: Phase 2 18, Phase 3 119, Phase 4 and pricing 56, worker 83. The
+previously timing-sensitive webhook test also passed 10 runs in a row.
+
+| # | Box (brief page) | Status |
+|---|---|---|
+| 1 | Exactly one usage event under retries (p4) | VERIFIED NOW |
+| 2 | Usage checked against plan; over limit rejected (p5) | VERIFIED NOW |
+| 3 | 429 / 402 with an explanation (p5) | VERIFIED NOW |
+| 4 | Monthly usage rolls up into a cost per tenant (p5) | VERIFIED NOW (API-call price: see note) |
+| 5 | Cached, reasoning and output pricing (p5) | VERIFIED NOW (tests) |
+| 6 | Pricing constants pinned, totals proven (p5) | VERIFIED NOW |
+| 7 | Subscription checkout in Stripe test mode (p5) | APPROVED MOCK PATH — REAL STRIPE NOT VERIFIED |
+| 8 | Webhooks verify, deduplicate, update plan/status (p5) | VERIFIED NOW with locally signed events; REAL STRIPE NOT VERIFIED |
+| 9 | Data model; tenants isolated (p5) | VERIFIED NOW |
+| 10 | README, diagram, setup, required files (p5, p7) | VERIFIED NOW (diagram rendering on GitHub not checked) |
+
+### 1. "A billable action creates exactly one usage event, even under retries" (p4)
+
+- Implementation: `app/services.py` (`MeteringService.generate`),
+  `app/repositories.py` (`reserve_request`), unique constraints in migration 0001.
+- Tests: `tests/test_phase2.py`: `test_successful_generate_creates_exactly_two_usage_events`
+  (one `api_call` and one `ai_token`), `test_duplicate_replays_original_saved_response`,
+  `test_same_key_with_different_payload_conflicts`,
+  `test_overlapping_requests_for_the_last_unit_use_it_once[same-key]`;
+  `tests/test_phase4.py::test_a_pricing_failure_stores_nothing_and_the_key_can_be_retried` (atomic rollback).
+- Observed (Q2), the same request twice, then the key with a different body:
+
+```text
+POST /generate -> 200 {"metering_request_id":"8ed31245-...","usage":{"api_calls":1,"ai_tokens":{"input":12,"cached_input":0,"output":18,"reasoning":0,"total":30},"cost_microusd":204}, ...}
+POST /generate -> 200 {... same "metering_request_id":"8ed31245-..." and same figures ...}
+POST /generate -> 409 {"error":{"code":"idempotency_conflict","message":"The idempotency key was already used with different request content.", ...}}
+GET /usage -> 200 {... "api_calls":{"used":1,...},"ai_tokens":{"used":30,...},"cost":{... "total":204,"priced_events":1 ...}}
+```
+
+### 2. "Usage is checked against the tenant's plan; requests over the limit are rejected" (p5)
+
+- Implementation: `MeteringService.generate`; the subscription row is locked
+  before usage is summed (`lock_current_subscription`).
+- Tests: `test_exact_quota_boundary_is_allowed`,
+  `test_api_quota_exceeded_without_partial_usage`,
+  `test_ai_quota_exceeded_without_partial_usage`,
+  `test_overlapping_requests_for_the_last_unit_use_it_once[different-keys]`:
+  two overlapping requests at 999/1,000 give one `200` and one `429`. With the
+  row lock removed by hand, that test failed with `[200, 200] == [200, 429]`.
+- Observed (Q2), tenant seeded at 999 calls and 99,970 tokens:
+
+```text
+GET /usage -> 200 {... "api_calls":{"used":999,"limit":1000,"remaining":1},"ai_tokens":{"used":99970,"limit":100000,"remaining":30 ...}}
+POST /generate -> 200 {...}
+POST /generate -> 429 (body in box 3)
+GET /usage -> 200 {... "api_calls":{"used":1000,"limit":1000,"remaining":0},"ai_tokens":{"used":100000,"limit":100000,"remaining":0 ...}}
+```
+
+### 3. "Responses carry the correct status codes (429 / 402) and a message explaining why" (p5)
+
+- Implementation: `MeteringService.generate`, error handlers in `app/main.py`.
+- Tests: the quota tests above;
+  `test_inactive_subscription_is_rejected_without_usage`.
+- Observed (Q2, then Q3 step 6 for a `past_due` subscription):
+
+```text
+POST /generate -> 429 {"error":{"code":"quota_exceeded","message":"The monthly API-call quota would be exceeded.","details":{"usage_type":"api_call","used":1000,"requested":1,"limit":1000,"period_start":"2026-12-01T00:00:00Z"}}, ...}
+6. signed subscription.updated past_due: 202 duplicate=False
+   generate is refused: 402 payment_required
+```
+
+- Note: `GET /usage` stays `200` for a `past_due` tenant and reports the status
+  (see `docs/decisions.md`).
+
+### 4. "Monthly usage rolls up into a cost figure per tenant" (p5)
+
+- Implementation: `UsageService.current_usage`,
+  `MeteringRepository.ai_token_summary`; past months: `app/jobs/`.
+- Tests: `tests/test_phase4.py`: `test_usage_reports_the_cost_and_breakdown`,
+  `test_three_requests_cost_612`, `test_another_tenants_events_never_change_my_cost`,
+  `test_month_boundaries_are_half_open_utc`.
+- Observed (Q2 boundary tenant, then the worker demonstration):
+
+```text
+GET /usage -> 200 {... "cost":{"unit":"micro_usd","total":200144,"known_total":200144,"priced_events":2,"unpriced_events":0,"pricing_versions":["anthropic-sonnet-5-5-2026-12-22"]}}
+{"month": "2026-11", "api_calls": 3, "ai_tokens": 90, "input_tokens": 36, "output_tokens": 54, "total_cost_microusd": 612, "priced_events": 3, "unpriced_events": 0, ...}
+```
+
+  200144 = 199940 (99,970 seeded input tokens) + 204 (the request).
+- **Open clarification (p4: "API calls to a monthly cost").** API calls are
+  counted and priced at **0** micro-USD because the brief names no rate.
+  Unanswered question for FlyRank: "Is zero micro-USD per API call acceptable,
+  or should the author choose a documented nonzero rate?"
+
+### 5. "AI token pricing handles cached input tokens, reasoning tokens, and output pricing correctly" (p5)
+
+- Implementation: `app/pricing.py`.
+- Tests: `tests/test_pricing.py`: `test_exact_costs`,
+  `test_cached_tokens_replace_input_charge_not_add_to_it`,
+  `test_reasoning_is_never_priced_separately`, `test_round_half_up`;
+  `tests/test_phase4.py::test_seeded_cached_and_reasoning_events_roll_up_exactly`.
+- Observed: these files pass (56 passed together, 2026-12-26). `/generate`
+  always uses 12 input, 0 cached, 18 output, 0 reasoning, so cached and
+  reasoning pricing is shown by tests, not through the API. Worked totals are in
+  "Phase 4: cost calculation" below.
+
+### 6. "Pricing constants are pinned in config, with proof of correct totals in EVIDENCE.md" (p5)
+
+- Implementation: `app/config.py`: input 2,000,000, cached input 100,000,
+  output 10,000,000 micro-USD per million tokens, version
+  `anthropic-sonnet-5-5-2026-12-22`.
+- Tests: `test_pinned_rates_and_version`, `test_rates_are_not_environment_overridable`,
+  `test_pricing_module_uses_no_floating_point`.
+- Observed (Q2): `12 x 2,000,000 + 18 x 10,000,000 = 204,000,000`, divided by
+  1,000,000 = 204, matching `"cost_microusd":204`.
+
+### 7. "Subscription checkout works end-to-end in Stripe test mode" (p5)
+
+- Implementation: `POST /billing/checkout`, `app/billing/service.py`, mock and
+  SDK providers.
+- Tests: `tests/test_phase3.py`: `test_full_lifecycle_upgrade_past_due_recover_cancel`,
+  `test_adapter_sends_expected_checkout_request`,
+  `test_adapter_translates_errors_and_refuses_live_keys`.
+- Observed (Q3):
+
+```text
+1. usage before checkout: plan=free status=active api_limit=1000 token_limit=100000
+2. mock checkout created: 200 https://checkout.mock.invalid/cs_test_mock_d...
+   usage after creating it (unchanged): plan=free status=active api_limit=1000 token_limit=100000
+3. signed checkout.session.completed: 202 duplicate=False
+   usage: plan=pro status=active api_limit=100000 token_limit=10000000
+```
+
+- **Not verified:** real Stripe network delivery and a real Checkout: no Stripe
+  account, hosted Checkout page, test card or Stripe CLI was used. No live
+  Stripe credentials or payments were used.
+
+#### Official FlyRank Approval — Stripe Mock/Test Fixtures
+
+- Source: FlyRank Intern Portal → Backend AI Engineering → LLM Usage Metering &
+  Billing Service → Q&A → Questions (the capstone's public Q&A).
+- Portal-displayed timestamp: August 11, 2026, 8:01:34 PM.
+- Question, asked by Aroosa (not by this project's author):
+
+  > "Hi! Stripe does not currently support accounts in Pakistan, so I cannot
+  > obtain Stripe test credentials. Can I implement the Stripe integration using
+  > the SDK with mocked/test fixtures, or should I switch to another capstone?"
+
+- Official FlyRank answer:
+
+  > "Hi Aroosa, you are welcome to use any resources at your disposal to
+  > complete the assignment and capstone. That means that you can continue with
+  > this capstone using the SDK with mocked/test fixtures, or you can choose
+  > another capstone or alternative to Stripe."
+
+- Application to MeterFlow: the answer covers the same Pakistan/Stripe
+  situation and explicitly permits the Stripe SDK with mocked/test fixtures.
+- Limitation: the approval does not verify anything. Real Stripe network
+  delivery and real Checkout remain unverified.
+- Provenance: the project author located this entry and supplied its text on
+  2026-12-27. It is transcribed here; no screenshot is stored in the repository.
+
+### 8. "Webhooks verify signatures, ignore duplicate events, and update tenant plan/status" (p5)
+
+- Implementation: `app/billing/webhooks.py`, `WebhookService`.
+- Tests: `test_bad_signatures_are_rejected_and_not_stored`,
+  `test_redelivery_is_deduplicated`, `test_concurrent_duplicates_apply_once`,
+  `tests/test_webhook_hardening.py`.
+- Observed (Q3):
+
+```text
+4. same event replayed: 200 duplicate=True
+   usage: plan=pro status=active api_limit=100000 token_limit=10000000
+5. cancellation with a forged signature: 400 invalid_signature
+   usage (unchanged): plan=pro status=active api_limit=100000 token_limit=10000000
+6. signed subscription.updated past_due: 202 duplicate=False
+   usage: plan=pro status=past_due api_limit=100000 token_limit=10000000
+7. signed subscription.updated active: 202 duplicate=False
+   generate works again: 200
+8. signed subscription.deleted: 202 duplicate=False
+   usage: plan=free status=active api_limit=1000 token_limit=100000
+```
+
+### 9. "Database includes tenants, plans, subscriptions, and usage events; customer data isolated per tenant" (p5)
+
+- Implementation: migrations 0001-0006, row-level security, `app/models.py`.
+- Tests: `test_tenant_usage_isolation`, `test_forged_tenant_guc_does_not_grant_rls_access`,
+  `test_application_role_cannot_update_subscriptions_or_usage_events`,
+  `tests/test_phase3.py::test_role_attributes_and_rls`.
+- Observed: all six migrations applied to an empty server, the demo tenants
+  reported separate usage (box 1: 1 call; box 2: 999), and these tests pass.
+
+### 10. "README + architecture diagram + setup instructions; the required files from Section 10 present" (p5, p7)
+
+- README has a Mermaid architecture diagram, the Quick start (one run command
+  plus a seed step) and limitations. `capstone.yaml`, `EVIDENCE.md`,
+  `BUILDLOG.md` and `.env.example` are present.
+- Observed: the README blocks ran as written. The diagram's rendering on GitHub
+  has not been viewed for this revision.
+
+### Shared requirements (p8)
+
+| Requirement | Evidence | Status |
+|---|---|---|
+| Layered design | `app/main.py`, `services.py`, `repositories.py`, `billing/`, `jobs/` | Source review |
+| Bad input gives clean 4xx | `422` in Q2; `tests/test_error_handling*.py`, `test_webhook_hardening.py` | VERIFIED NOW |
+| Background job, off the request path | README "Background worker"; output below | VERIFIED NOW |
+| Retries and failure alert | output below; `tests/test_worker.py` | VERIFIED NOW; the alert is stored and logged, not sent |
+| Migrations, indexes, isolation | box 9 | VERIFIED NOW |
+| Retried action happens once | boxes 1 and 8 | VERIFIED NOW |
+| Secrets from env, never logged | `.env` ignored; `test_the_alert_is_durable_single_and_free_of_sensitive_text` | Source review and tests |
+| AI cost per call, budget guard | No AI provider is called | NOT APPLICABLE (the brief, p6, allows simulated tokens) |
+| Stripe test mode only; integer money (p3) | live keys and events refused; `test_pricing_module_uses_no_floating_point` | VERIFIED NOW |
+
+Worker demonstration, trimmed:
+
+```text
+INFO job_claimed job_id=b4b4b608-... attempt=1/3
+INFO job_completed job_id=b4b4b608-... attempt=1
+WARNING job_retry_scheduled job_id=0c83f27d-... attempt=1/3 category=database_error:42501 delay_seconds=1.0
+WARNING job_retry_scheduled job_id=0c83f27d-... attempt=2/3 category=database_error:42501 delay_seconds=2.0
+ERROR JOB_FAILED_ALERT job_id=0c83f27d-... job_type=monthly_usage_rollup period=2026-10-01 attempts=3/3 category=database_error:42501
+{"job_id": "0c83f27d-...", "job_type": "monthly_usage_rollup", "period_start": "2026-10-01", "attempts": 3, "category": "database_error:42501", ...}
+```
+
+---
+
 ## Initial Phase 2 PostgreSQL integration tests
 
 Command:

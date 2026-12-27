@@ -213,8 +213,12 @@ def set_period(payload: dict, period: tuple) -> dict:
 
 
 def update_at(t, offset: int, status: str, period: tuple) -> dict:
-    """An update `offset` seconds from now, so that events are strictly ordered."""
-    created = int(time.time()) + offset
+    """An update `offset` seconds after the test's first one, so ordering is exact.
+
+    The base time is read once per test: reading the clock on every call let a
+    second tick over between two calls and give different offsets the same time.
+    """
+    created = t.setdefault("base_time", int(time.time())) + offset
     return set_period(fx.updated(t["sub"], t["customer"], status, created=created), period)
 
 

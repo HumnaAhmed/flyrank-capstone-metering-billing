@@ -89,11 +89,8 @@ unmodified raw request body before accepting an event.
 
 Services own policy and transaction boundaries:
 
-- `MeterService.record(tenant, usage_type, quantity, idempotency_key)` handles
-  one usage type as one idempotent operation. The `/generate` orchestration
-  reserves its client key once, then applies the same quota and event-writing
-  logic to both usage types in one transaction; it does not call `record`
-  twice with the same key.
+- `MeteringService.generate` handles `/generate`: it reserves the client key
+  once, checks both quotas and writes both usage events in one transaction.
 - `UsageService` builds the authenticated tenant's current-month usage, token
   breakdown and cost response from stored events.
 - `app/pricing.py` is the pure, integer-only cost calculator; it validates token
@@ -119,8 +116,8 @@ constraints as the final integrity boundary.
 ### Database layer
 
 PostgreSQL stores the four core entities (`tenants`, `plans`, `subscriptions`,
-`usage_events`) and the supporting API-key, metering-request, and webhook-event
-tables. UUIDs identify records; timestamps use `timestamptz`; usage quantities
+`usage_events`) and the supporting API-key, metering-request, Checkout-session,
+webhook-event, job, alert and rollup tables. UUIDs identify records; timestamps use `timestamptz`; usage quantities
 are integers; money is integer micro-USD. PostgreSQL RLS is enabled on
 tenant-owned tables. The API runtime role is not the table owner and does not
 have `BYPASSRLS`. API-key verification uses a narrowly scoped
@@ -165,7 +162,6 @@ else keeps using `meterflow_app`.
    all roll back; a retry can safely process the request. A successful replay
    returns the original response rather than charging again.
 
-For a direct `MeterService.record` call, one logical request creates one event.
 For `/generate`, one logical request creates one API-call event and one
 AI-token event. Both use the same parent metering request; `usage_events`
 allows at most one row per `(request_id, usage_type)`, so the expected pair is
@@ -188,6 +184,5 @@ repriced. `/usage` reports a `null` cost total if any AI-token event in the
 period is unpriced, plus `known_total` and the unpriced count; unknown cost is
 never shown as zero.
 
-Stripe is restricted to test mode. If credentials or an account are
-unavailable, later integration work must use a mock adapter and local signed
-test fixtures; it must not claim that a live Stripe flow succeeded.
+Stripe is restricted to test mode. Without an account, the mock adapter and
+locally signed events are used; neither shows that a real Stripe flow works.

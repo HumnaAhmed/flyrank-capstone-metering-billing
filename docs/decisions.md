@@ -13,7 +13,7 @@
 | Duplicate result | Persist request hash, response status, and response JSON in the same transaction as usage | Matching retries return the original result; a key reused with different input gets 409. |
 | Cost storage | Nullable integer micro-USD (`BIGINT`; one million units per USD); `NULL` only for events recorded before Phase 4 pricing | Retains sub-cent precision without floating-point storage and keeps unknown cost distinct from zero. |
 | Token categories | `cached_input <= input`; `reasoning <= output`; total is input + output | Cached tokens are a cheaper subset of input; reasoning is already part of output and is never double-counted. |
-| Stripe | Test mode only; verify signatures; unique event ID; process/retry asynchronously | Avoids real payments and makes duplicate/out-of-order delivery manageable. |
+| Stripe | Test mode only; verify signatures; unique event ID; process/retry asynchronously (superseded by Phase 3: synchronous) | Avoids real payments and makes duplicate/out-of-order delivery manageable. |
 | Stripe account fallback | Mock adapter and local signed test fixtures | The project remains completable with free local tools; tests must not be presented as a live Stripe transaction. |
 | Deployment shape | One API, PostgreSQL, and a small background worker | Separates responsibilities without unnecessary microservices. |
 
