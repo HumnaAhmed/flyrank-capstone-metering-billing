@@ -278,3 +278,11 @@ Result: 539 passed, 0 failed, 0 skipped (2026-12-26).
 
 Still open: the written Stripe mock approval is not in the repository; the
 brief does not say what an API call costs; real Stripe is unverified.
+
+## Stripe mock approval recorded (2026-12-27)
+
+The project author located the official answer in the capstone's public Q&A
+(asked by another intern, Aroosa, about the same Pakistan/Stripe problem) and
+supplied its contents. Claude Code transcribed it into `EVIDENCE.md` and updated
+the README reference; it did not view the portal itself. No code changed. Real
+Stripe is still unverified, and the API-call price question is still open.

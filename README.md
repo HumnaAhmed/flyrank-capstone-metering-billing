@@ -9,8 +9,9 @@ A separate background worker totals each closed month per tenant (see "Backgroun
 **Stripe status.** The Stripe Python SDK is integrated, but it has only been
 exercised against a mock provider, a replaced SDK HTTP client, and locally
 signed events. No real Stripe account, Checkout page, or webhook delivery has
-been used or verified. FlyRank approved this because Stripe registration is
-unavailable in Pakistan.
+been used or verified. FlyRank's public capstone Q&A permits the SDK with
+mocked/test fixtures where Stripe is unavailable in Pakistan (see
+[the recorded answer](EVIDENCE.md#official-flyrank-approval--stripe-mocktest-fixtures)).
 
 **Documents:** [requirement evidence](EVIDENCE.md) · [design](DESIGN.md) ·
 [architecture](docs/architecture.md) · [API contract](docs/api-contract.md) ·

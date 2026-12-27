@@ -103,9 +103,10 @@ GET /usage -> 200 {... "cost":{"unit":"micro_usd","total":200144,"known_total":2
 ```
 
   200144 = 199940 (99,970 seeded input tokens) + 204 (the request).
-- **Open interpretation (p4: "API calls to a monthly cost").** API calls are
-  counted and priced at **0** micro-USD because the brief names no rate. FlyRank
-  has not confirmed that a zero rate is acceptable.
+- **Open clarification (p4: "API calls to a monthly cost").** API calls are
+  counted and priced at **0** micro-USD because the brief names no rate.
+  Unanswered question for FlyRank: "Is zero micro-USD per API call acceptable,
+  or should the author choose a documented nonzero rate?"
 
 ### 5. "AI token pricing handles cached input tokens, reasoning tokens, and output pricing correctly" (p5)
 
@@ -146,10 +147,34 @@ GET /usage -> 200 {... "cost":{"unit":"micro_usd","total":200144,"known_total":2
    usage: plan=pro status=active api_limit=100000 token_limit=10000000
 ```
 
-- **Not verified:** no real Stripe account, hosted Checkout page, test card,
-  Stripe CLI or network delivery. The mock path is used because Stripe
-  registration is unavailable in Pakistan; the author states FlyRank approved
-  it. **A copy of that written approval is not in this repository.**
+- **Not verified:** real Stripe network delivery and a real Checkout: no Stripe
+  account, hosted Checkout page, test card or Stripe CLI was used. No live
+  Stripe credentials or payments were used.
+
+#### Official FlyRank Approval — Stripe Mock/Test Fixtures
+
+- Source: FlyRank Intern Portal → Backend AI Engineering → LLM Usage Metering &
+  Billing Service → Q&A → Questions (the capstone's public Q&A).
+- Portal-displayed timestamp: August 11, 2026, 8:01:34 PM.
+- Question, asked by Aroosa (not by this project's author):
+
+  > "Hi! Stripe does not currently support accounts in Pakistan, so I cannot
+  > obtain Stripe test credentials. Can I implement the Stripe integration using
+  > the SDK with mocked/test fixtures, or should I switch to another capstone?"
+
+- Official FlyRank answer:
+
+  > "Hi Aroosa, you are welcome to use any resources at your disposal to
+  > complete the assignment and capstone. That means that you can continue with
+  > this capstone using the SDK with mocked/test fixtures, or you can choose
+  > another capstone or alternative to Stripe."
+
+- Application to MeterFlow: the answer covers the same Pakistan/Stripe
+  situation and explicitly permits the Stripe SDK with mocked/test fixtures.
+- Limitation: the approval does not verify anything. Real Stripe network
+  delivery and real Checkout remain unverified.
+- Provenance: the project author located this entry and supplied its text on
+  2026-12-27. It is transcribed here; no screenshot is stored in the repository.
 
 ### 8. "Webhooks verify signatures, ignore duplicate events, and update tenant plan/status" (p5)
 
