@@ -1,4 +1,6 @@
-"""Pure, integer-only AI-token cost calculation.
+"""Pure, integer-only cost calculation for API calls and AI tokens.
+
+An API call costs API_CALL_RATE_MICRO_USD. For AI tokens:
 
 cost_microusd = round_half_up(
     ((input - cached) * input_rate + cached * cached_rate + output * output_rate)
@@ -15,6 +17,7 @@ cost_microusd = round_half_up(
 """
 
 from app.config import (
+    API_CALL_RATE_MICRO_USD,
     CACHED_INPUT_RATE_MICROUSD_PER_MTOK,
     INPUT_RATE_MICROUSD_PER_MTOK,
     OUTPUT_RATE_MICROUSD_PER_MTOK,
@@ -39,10 +42,21 @@ validate_rates(
 )
 
 
+if type(API_CALL_RATE_MICRO_USD) is not int or API_CALL_RATE_MICRO_USD <= 0:
+    raise ValueError("The API call rate must be a positive integer.")
+
+
 def _count(name: str, value: int) -> int:
     if type(value) is not int or value < 0:
         raise ValueError(f"{name} tokens must be a non-negative integer.")
     return value
+
+
+def calculate_api_call_cost_microusd(calls: int) -> int:
+    """Cost of an api_call event in whole micro-USD."""
+    if type(calls) is not int or calls < 0:
+        raise ValueError("API calls must be a non-negative integer.")
+    return calls * API_CALL_RATE_MICRO_USD
 
 
 def calculate_cost_microusd(

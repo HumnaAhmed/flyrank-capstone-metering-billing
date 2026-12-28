@@ -86,7 +86,7 @@ def test_the_seeded_usage_rolls_up_to_the_figures_the_seed_reports(monkeypatch):
     assert (str(tenant), api_calls, ai_tokens, known_cost) == (
         expected["tenant_id"], expected["api_calls"], expected["ai_tokens"], expected["known_cost_microusd"]
     )
-    assert (api_calls, ai_tokens, known_cost, priced, unpriced) == (3, 90, 612, 3, 0)
+    assert (api_calls, ai_tokens, known_cost, priced, unpriced) == (3, 90, 615, 3, 0)
 
     with psycopg.connect(ADMIN_URL) as connection, pytest.raises(demo_seed.Refused):
         demo_seed.seed(connection, MONTH_START)

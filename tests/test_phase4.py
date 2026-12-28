@@ -2,7 +2,7 @@
 
 Rates (micro-USD per million tokens): input 2,000,000, cached 100,000, output
 10,000,000. The simulated /generate event (12 input, 0 cached, 18 output,
-0 reasoning) costs exactly 204 micro-USD.
+0 reasoning) costs exactly 204 micro-USD, plus 1 for the API call.
 """
 
 import json
@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from conftest import ADMIN_URL, APP_URL, add_usage, auth, provision_tenant
 
-VERSION = "anthropic-sonnet-5-5-2026-12-22"
+VERSION = "anthropic-sonnet-5-5-aws-http-api-2026-12-28"
 
 
 def generate(client, key, idempotency_key):
@@ -47,7 +47,7 @@ def sql_cost_sum(tenant_id):
     with psycopg.connect(ADMIN_URL) as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT COALESCE(SUM(cost_microusd), 0) FROM usage_events "
-            "WHERE tenant_id = %s AND usage_type = 'ai_token'",
+            "WHERE tenant_id = %s",
             (tenant_id,),
         )
         return cur.fetchone()[0]
@@ -72,12 +72,12 @@ def seed_priced(tenant_id, tokens, cost, version=VERSION, occurred_at=None):
 # /generate stores and returns the exact cost -----------------------------
 
 
-def test_generate_stores_and_returns_204_micro_usd(client):
+def test_generate_stores_and_returns_205_micro_usd(client):
     key, _, tenant_id = provision_tenant("Cost generate")
     response = generate(client, key, "cost-1")
     assert response.status_code == 200
     body = response.json()
-    assert body["usage"]["cost_microusd"] == 204
+    assert body["usage"]["cost_microusd"] == 205
     assert type(body["usage"]["cost_microusd"]) is int
     assert body["usage"]["ai_tokens"] == {
         "input": 12,
@@ -89,7 +89,7 @@ def test_generate_stores_and_returns_204_micro_usd(client):
     rows = {row[0]: row for row in events(tenant_id)}
     assert rows["ai_token"][1:] == (30, 12, 0, 18, 0, 204, VERSION)
     # API calls stay metered but carry no monetary cost and no pricing version.
-    assert rows["api_call"][1:] == (1, None, None, None, None, 0, None)
+    assert rows["api_call"][1:] == (1, None, None, None, None, 1, VERSION)
 
 
 def test_usage_reports_the_cost_and_breakdown(client):
@@ -105,8 +105,8 @@ def test_usage_reports_the_cost_and_breakdown(client):
     }
     assert body["cost"] == {
         "unit": "micro_usd",
-        "total": 204,
-        "known_total": 204,
+        "total": 205,
+        "known_total": 205,
         "priced_events": 1,
         "unpriced_events": 0,
         "pricing_versions": [VERSION],
@@ -120,19 +120,19 @@ def test_replay_returns_the_saved_cost_and_adds_no_event(client):
     first = generate(client, key, "same-key")
     replay = generate(client, key, "same-key")
     assert replay.json() == first.json()
-    assert replay.json()["usage"]["cost_microusd"] == 204
+    assert replay.json()["usage"]["cost_microusd"] == 205
     assert len(events(tenant_id)) == 2
-    assert usage(client, key)["cost"]["total"] == 204
+    assert usage(client, key)["cost"]["total"] == 205
 
 
-def test_three_requests_cost_612(client):
+def test_three_requests_cost_615(client):
     key, _, tenant_id = provision_tenant("Cost three")
     for index in range(3):
         assert generate(client, key, f"three-{index}").status_code == 200
     cost = usage(client, key)["cost"]
-    assert cost["total"] == cost["known_total"] == 612
+    assert cost["total"] == cost["known_total"] == 615
     assert cost["priced_events"] == 3
-    assert sql_cost_sum(tenant_id) == 612
+    assert sql_cost_sum(tenant_id) == 615
 
 
 def test_empty_month_is_zero_not_unknown(client):
@@ -164,8 +164,8 @@ def test_seeded_cached_and_reasoning_events_roll_up_exactly(client):
     assert generate(client, key, "seeded-generate").status_code == 200  # 204
 
     body = usage(client, key)
-    assert body["cost"]["total"] == 6240 + 1 + 204 == 6445
-    assert body["cost"]["known_total"] == 6445
+    assert body["cost"]["total"] == 6240 + 1 + 205 == 6446
+    assert body["cost"]["known_total"] == 6446
     assert body["cost"]["priced_events"] == 3
     assert body["usage"]["ai_tokens"]["breakdown"] == {
         "input": 1000 + 5 + 12,
@@ -217,7 +217,7 @@ def test_new_events_do_not_reprice_or_backfill_old_ones(client):
     )
     assert costs == [None, 204]
     cost = usage(client, key)["cost"]
-    assert (cost["total"], cost["known_total"], cost["unpriced_events"]) == (None, 204, 1)
+    assert (cost["total"], cost["known_total"], cost["unpriced_events"]) == (None, 205, 1)
 
 
 def test_mixed_pricing_versions_are_listed(client):
@@ -226,7 +226,30 @@ def test_mixed_pricing_versions_are_listed(client):
     generate(client, key, "versions")
     cost = usage(client, key)["cost"]
     assert cost["pricing_versions"] == sorted(["older-version", VERSION])
-    assert cost["total"] == 224
+    assert cost["total"] == 225
+
+
+def test_events_from_before_the_api_call_rate_keep_their_zero_cost(client):
+    key, _, tenant_id = provision_tenant("Cost zero-rate history")
+    add_usage(tenant_id, "api_call", 5, cost_microusd=0)  # as stored before this rate
+    assert generate(client, key, "new-rate").status_code == 200
+    old, new = sorted(
+        (row[6], row[7] or "") for row in events(tenant_id) if row[0] == "api_call"
+    )
+    assert (old, new) == ((0, ""), (1, VERSION))
+    body = usage(client, key)
+    assert body["usage"]["api_calls"]["used"] == 6
+    assert body["cost"]["total"] == 205
+    assert body["cost"]["priced_events"] == 1  # still counts AI-token events only
+
+
+def test_several_api_calls_are_each_charged_once(client):
+    key, _, tenant_id = provision_tenant("Cost api calls only")
+    add_usage(tenant_id, "api_call", 7)
+    cost = usage(client, key)["cost"]
+    assert (cost["total"], cost["priced_events"], cost["unpriced_events"]) == (7, 0, 0)
+    assert cost["pricing_versions"] == [VERSION]
+    assert sql_cost_sum(tenant_id) == 7
 
 
 # Month boundaries -----------------------------------------------------------
@@ -279,7 +302,7 @@ def test_generate_under_a_frozen_clock_lands_in_that_month(client, monkeypatch):
     key, _, tenant_id = provision_tenant("Cost clock")
     freeze_clock(monkeypatch, datetime(2027, 6, 30, 23, 59, 59, tzinfo=timezone.utc))
     assert generate(client, key, "clock").status_code == 200
-    assert usage(client, key)["cost"]["total"] == 204
+    assert usage(client, key)["cost"]["total"] == 205
     freeze_clock(monkeypatch, datetime(2027, 7, 1, tzinfo=timezone.utc))
     assert usage(client, key)["cost"]["total"] == 0
 
@@ -294,7 +317,7 @@ def test_another_tenants_events_never_change_my_cost(client):
     seed_priced(tenant_b, (1000, 400, 500, 200), 6240)
     add_usage(tenant_b, "ai_token", 40)
     a = usage(client, key_a)
-    assert a["cost"]["total"] == 204 and a["cost"]["unpriced_events"] == 0
+    assert a["cost"]["total"] == 205 and a["cost"]["unpriced_events"] == 0
     b = usage(client, key_b)
     assert b["cost"]["total"] is None and b["cost"]["known_total"] == 6240
 
@@ -309,7 +332,7 @@ def test_usage_numbers_are_json_integers(client):
     body = json.loads(
         client.get("/usage", headers=auth(key)).text, parse_float=reject_float
     )
-    assert body["cost"]["total"] == 204
+    assert body["cost"]["total"] == 205
 
 
 def test_application_role_cannot_rewrite_a_cost(client):
@@ -350,7 +373,7 @@ def test_a_pricing_failure_stores_nothing_and_the_key_can_be_retried(monkeypatch
     with TestClient(app) as healthy:
         retry = generate(healthy, key, "retry-me")
         assert retry.status_code == 200
-        assert retry.json()["usage"]["cost_microusd"] == 204
+        assert retry.json()["usage"]["cost_microusd"] == 205
     assert len(events(tenant_id)) == 2
 
 
@@ -358,5 +381,5 @@ def test_pro_tenant_costs_match_free(client):
     key, _, _ = provision_tenant("Cost pro", plan_code="pro")
     generate(client, key, "pro")
     body = usage(client, key)
-    assert body["cost"]["total"] == 204
+    assert body["cost"]["total"] == 205
     assert body["usage"]["ai_tokens"]["limit"] == 10_000_000

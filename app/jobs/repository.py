@@ -176,7 +176,7 @@ class JobRepository:
                 coalesce(sum(cached_input_tokens), 0),
                 coalesce(sum(output_tokens), 0),
                 coalesce(sum(reasoning_tokens), 0),
-                coalesce(sum(cost_microusd) FILTER (WHERE usage_type = 'ai_token'), 0),
+                coalesce(sum(cost_microusd), 0),
                 count(cost_microusd) FILTER (WHERE usage_type = 'ai_token'),
                 count(*) FILTER (WHERE usage_type = 'ai_token' AND cost_microusd IS NULL),
                 now()

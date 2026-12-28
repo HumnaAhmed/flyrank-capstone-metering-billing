@@ -27,7 +27,7 @@ from psycopg.conninfo import conninfo_to_dict
 
 from app.config import PRICING_VERSION
 from app.jobs.service import PermanentJobError, period_bounds
-from app.pricing import calculate_cost_microusd
+from app.pricing import calculate_api_call_cost_microusd, calculate_cost_microusd
 from app.services import SIMULATED_INPUT_TOKENS, SIMULATED_OUTPUT_TOKENS, utc_now
 
 URL_VARIABLE = "METERFLOW_DEMO_ADMIN_URL"
@@ -84,9 +84,10 @@ def seed(connection: psycopg.Connection, start: datetime) -> dict:
         )
         connection.execute(
             "INSERT INTO usage_events (id, tenant_id, metering_request_id, usage_type, quantity,"
-            " cost_microusd, occurred_at, created_at)"
-            " VALUES (%s, %s, %s, 'api_call', 1, 0, %s, %s)",
-            (uuid.uuid4(), DEMO_TENANT, request, when, when),
+            " cost_microusd, pricing_version, occurred_at, created_at)"
+            " VALUES (%s, %s, %s, 'api_call', 1, %s, %s, %s, %s)",
+            (uuid.uuid4(), DEMO_TENANT, request, calculate_api_call_cost_microusd(1),
+             PRICING_VERSION, when, when),
         )
         connection.execute(
             "INSERT INTO usage_events (id, tenant_id, metering_request_id, usage_type, quantity,"
@@ -100,7 +101,7 @@ def seed(connection: psycopg.Connection, start: datetime) -> dict:
         "tenant_id": str(DEMO_TENANT),
         "api_calls": REQUESTS,
         "ai_tokens": REQUESTS * tokens,
-        "known_cost_microusd": REQUESTS * cost,
+        "known_cost_microusd": REQUESTS * (calculate_api_call_cost_microusd(1) + cost),
     }
 
 
@@ -144,9 +145,10 @@ def _seed_boundary_usage(connection: psycopg.Connection, tenant: uuid.UUID, now:
     )
     connection.execute(
         "INSERT INTO usage_events (id, tenant_id, metering_request_id, usage_type, quantity,"
-        " cost_microusd, occurred_at, created_at)"
-        " VALUES (%s, %s, %s, 'api_call', %s, 0, %s, %s)",
-        (uuid.uuid4(), tenant, request, BOUNDARY_API_CALLS, now, now),
+        " cost_microusd, pricing_version, occurred_at, created_at)"
+        " VALUES (%s, %s, %s, 'api_call', %s, %s, %s, %s, %s)",
+        (uuid.uuid4(), tenant, request, BOUNDARY_API_CALLS,
+         calculate_api_call_cost_microusd(BOUNDARY_API_CALLS), PRICING_VERSION, now, now),
     )
     connection.execute(
         "INSERT INTO usage_events (id, tenant_id, metering_request_id, usage_type, quantity,"

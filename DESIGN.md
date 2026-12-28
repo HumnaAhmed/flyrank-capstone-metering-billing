@@ -71,12 +71,13 @@ charges overage. Other non-goals are in [decisions](docs/decisions.md).
 Known event costs are stored as integer micro-USD (`1,000,000 micro-USD = $1`),
 never floating point. Phase 4 prices AI-token events with integer rates pinned
 in `app/config.py` (Claude Sonnet 5.5 list prices, version
-`anthropic-sonnet-5-5-2026-12-22`: input 2,000,000, cached input 100,000,
+`anthropic-sonnet-5-5-aws-http-api-2026-12-28`: input 2,000,000, cached input 100,000,
 output 10,000,000 micro-USD per million tokens). Cost is
 `round_half_up(((input - cached_input) * input_rate + cached_input *
 cached_rate + output * output_rate) / 1,000,000)`. Reasoning tokens are
-included in output, not added a second time. API calls count toward quota but
-cost 0, because no separate API-call price was specified. Events recorded before
+included in output, not added a second time. API calls count toward quota and
+cost 1 micro-USD each, a benchmark-based assumption (see `docs/decisions.md`).
+Events recorded before
 pricing existed keep an unknown (`null`) cost and are never repriced; a total
 that includes one is `null`, not zero. No AI provider is called.
 

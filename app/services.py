@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from app.config import PRICING_VERSION
-from app.pricing import calculate_cost_microusd
+from app.pricing import calculate_api_call_cost_microusd, calculate_cost_microusd
 from app.repositories import MeteringRepository
 
 
@@ -164,6 +164,8 @@ class MeteringService:
                     quantity=1,
                     token_breakdown=(None, None, None, None),
                     now=now,
+                    cost_microusd=calculate_api_call_cost_microusd(1),
+                    pricing_version=PRICING_VERSION,
                 )
                 # Priced in this transaction, so the cost commits (or rolls back)
                 # together with the events and the saved idempotent response.
@@ -193,7 +195,8 @@ class MeteringService:
                             "reasoning": 0,
                             "total": 30,
                         },
-                        "cost_microusd": cost_microusd,
+                        # The whole request: the API call and its tokens.
+                        "cost_microusd": calculate_api_call_cost_microusd(1) + cost_microusd,
                     },
                 }
 

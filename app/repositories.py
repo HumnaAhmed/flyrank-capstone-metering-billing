@@ -105,10 +105,11 @@ class MeteringRepository:
         period_start: datetime,
         period_end: datetime,
     ) -> dict:
-        """Month totals over ai_token events: token classes and cost.
+        """Month totals: AI-token classes, and cost over all usage events.
 
-        Events with a NULL cost are counted as unpriced and contribute nothing
-        to known_total; they are never treated as zero cost.
+        known_total and pricing_versions cover api_call and ai_token events.
+        priced_events and unpriced_events count AI-token events only. A NULL
+        cost adds nothing to known_total and is never treated as zero cost.
         """
         zero = func.coalesce
         statement = select(
@@ -117,14 +118,17 @@ class MeteringRepository:
             zero(func.sum(UsageEvent.output_tokens), 0),
             zero(func.sum(UsageEvent.reasoning_tokens), 0),
             zero(func.sum(UsageEvent.cost_microusd), 0),
-            func.count().filter(UsageEvent.cost_microusd.is_not(None)),
-            func.count().filter(UsageEvent.cost_microusd.is_(None)),
+            func.count().filter(
+                UsageEvent.usage_type == "ai_token", UsageEvent.cost_microusd.is_not(None)
+            ),
+            func.count().filter(
+                UsageEvent.usage_type == "ai_token", UsageEvent.cost_microusd.is_(None)
+            ),
             func.array_agg(func.distinct(UsageEvent.pricing_version)).filter(
                 UsageEvent.pricing_version.is_not(None)
             ),
         ).where(
             UsageEvent.tenant_id == tenant_id,
-            UsageEvent.usage_type == "ai_token",
             UsageEvent.occurred_at >= period_start,
             UsageEvent.occurred_at < period_end,
         )
@@ -163,10 +167,9 @@ class MeteringRepository:
                 cached_input_tokens=token_breakdown[1],
                 output_tokens=token_breakdown[2],
                 reasoning_tokens=token_breakdown[3],
-                # API calls carry no separate price (always 0). An ai_token event
-                # is priced by the caller or stays NULL (unknown), never 0.
-                cost_microusd=0 if usage_type == "api_call" else cost_microusd,
-                pricing_version=None if usage_type == "api_call" else pricing_version,
+                # Priced by the caller, or NULL (unknown), never 0.
+                cost_microusd=cost_microusd,
+                pricing_version=pricing_version,
                 occurred_at=now,
                 created_at=now,
             )

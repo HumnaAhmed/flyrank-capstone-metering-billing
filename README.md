@@ -3,7 +3,7 @@
 A tenant-aware FastAPI usage metering and billing backend backed by PostgreSQL.
 It implements `POST /generate`, `GET /usage`, `GET /plans`,
 `POST /billing/checkout`, and `POST /webhooks/stripe`.
-AI-token cost is calculated in integer micro-USD at pinned rates (see "Cost and pricing").
+API calls and AI tokens are priced in integer micro-USD at pinned rates (see "Cost and pricing").
 A separate background worker totals each closed month per tenant (see "Background worker").
 
 **Stripe status.** The Stripe Python SDK is integrated, but it has only been
@@ -153,11 +153,11 @@ Expected, in order:
 |---|---|
 | `GET /plans` | `200`, Free and Pro limits |
 | `GET /usage` without a key | `401 unauthorized` |
-| first `/generate` | `200`, 30 AI tokens, `cost_microusd` 204 |
+| first `/generate` | `200`, 30 AI tokens, `cost_microusd` 205 (204 for tokens, 1 for the call) |
 | same key, same body | `200`, the identical response; nothing is added |
 | same key, different body | `409 idempotency_conflict` |
 | empty prompt | `422 validation_error` |
-| `/usage` | 1 API call, 30 tokens, cost 204 |
+| `/usage` | 1 API call, 30 tokens, cost 205 |
 | boundary `/usage` | 999 of 1,000 calls, 99,970 of 100,000 tokens |
 | the request that reaches the limit exactly | `200` |
 | the next request | `429 quota_exceeded`, with used and limit |
@@ -441,7 +441,7 @@ py -m app.worker rollups --month 2026-11
 ```
 
 Expected: the job is `completed` after 1 attempt, and the rollup shows 3 API
-calls, 90 AI tokens and a cost of 612 micro-USD.
+calls, 90 AI tokens and a cost of 615 micro-USD.
 
 **Optional failure alert.** Take away one permission the job needs, then watch
 three attempts fail. `run --once` only runs what is due, so it is repeated after
@@ -518,12 +518,14 @@ usage imported into a month afterwards is not included.
 
 ## Cost and pricing
 
-AI-token cost is calculated in integer micro-USD (1,000,000 micro-USD = $1)
-inside the `/generate` transaction and stored on the `ai_token` usage event with
-the pricing version. No floating-point number is used for money.
+Cost is calculated in integer micro-USD (1,000,000 micro-USD = $1) inside the
+`/generate` transaction. The `api_call` event and the `ai_token` event each store
+their own cost and the pricing version. No floating-point number is used for money.
 
 ```text
-cost_microusd = round_half_up(
+api_call cost_microusd = calls * 1
+
+ai_token cost_microusd = round_half_up(
     ((input - cached) * input_rate + cached * cached_rate + output * output_rate)
     / 1,000,000)
 ```
@@ -539,23 +541,50 @@ cost_microusd = round_half_up(
 
 | Token class | Published | Pinned rate | Version |
 |---|---|---|---|
-| Input | $2 / MTok | `2,000,000` | `anthropic-sonnet-5-5-2026-12-22` |
+| Input | $2 / MTok | `2,000,000` | `anthropic-sonnet-5-5-aws-http-api-2026-12-28` |
 | Cached input (cache read) | $0.10 / MTok | `100,000` | |
 | Output (includes reasoning) | $10 / MTok | `10,000,000` | |
 
 - The simulated `/generate` event is always 12 input, 0 cached, 18 output and
   0 reasoning tokens: `12 x 2,000,000 + 18 x 10,000,000 = 204,000,000`, divided
-  by 1,000,000 is exactly **204 micro-USD** ($0.000204). No AI provider is
-  called; the rates only price the simulated tokens.
-- **API calls** are metered against the quota but cost **0** micro-USD, because
-  no separate API-call price has been specified.
+  by 1,000,000 is exactly **204 micro-USD**. With the API call, one request costs
+  **205 micro-USD** ($0.000205), which is what `/generate` returns. No AI
+  provider is called; the rates only price the simulated tokens.
+- **API calls** cost **1 micro-USD** per successful call
+  (`API_CALL_RATE_MICRO_USD`, see below). Replays, failed requests and quota or
+  subscription rejections record no usage, so they cost nothing.
 - Each event is rounded once and stored; a month's total is the sum of stored
   event costs, so it can differ by a few micro-USD from rounding the whole month
-  once. Changing the rates later affects only new events: every event keeps its
-  own `pricing_version`, and history is never repriced or backfilled.
+  once. Changing the rates affects only new events: every event keeps the cost
+  and `pricing_version` stored when it was written, and history is never repriced
+  or backfilled. `api_call` events written before the rate existed keep cost `0`
+  and no version, so a month spanning the change mixes both. Older rates are not
+  kept as a table in the code; the stored events are the record.
 - **Unknown is not zero.** Events recorded before pricing existed keep a `NULL`
   cost. If any event this month is unpriced, `cost.total` is `null` and
   `known_total` still shows the priced part. A month with no events costs `0`.
+
+### API-call rate
+
+The capstone requirements specify versioned API-call and token pricing constants
+but do not prescribe a fixed API-call rate. MeterFlow adopts a flat API-call rate
+of 1 micro-USD per successful API call, benchmarked against the published
+first-tier request price of Amazon AWS API Gateway HTTP API (USD $1.00 per
+million requests; <https://aws.amazon.com/api-gateway/pricing/>). The benchmark was retrieved on December 28, 2026.
+MeterFlow uses a simplified flat rate and does not reproduce AWS volume
+discounts, payload-based metering, data-transfer charges, or additional
+infrastructure charges. MeterFlow is not represented as deployed on AWS. The rate
+is a market-benchmarked implementation assumption, not an official
+FlyRank-prescribed rate.
+
+- Figure checked: US East (N. Virginia), first 300 million requests per month,
+  $1.00 per million ($0.90 above that). $1.00 / 1,000,000 = 1 micro-USD.
+- It is non-zero so that metered API calls appear in the monthly cost, as the
+  brief's "API calls to a monthly cost" asks.
+- Our question to FlyRank about the rate is unanswered. A different whole
+  micro-USD rate means changing `API_CALL_RATE_MICRO_USD` and `PRICING_VERSION`
+  in `app/config.py` (and the expected totals). A rate below 1 micro-USD per
+  call would need a different unit.
 
 `GET /usage` reports, for the current UTC month (`[start, end)` on
 `occurred_at`):
@@ -569,13 +598,14 @@ cost_microusd = round_half_up(
     "ai_tokens": {"used": 30, "limit": 100000, "remaining": 99970,
       "breakdown": {"input": 12, "cached_input": 0, "output": 18, "reasoning": 0}}
   },
-  "cost": {"unit": "micro_usd", "total": 204, "known_total": 204,
+  "cost": {"unit": "micro_usd", "total": 205, "known_total": 205,
            "priced_events": 1, "unpriced_events": 0,
-           "pricing_versions": ["anthropic-sonnet-5-5-2026-12-22"]}
+           "pricing_versions": ["anthropic-sonnet-5-5-aws-http-api-2026-12-28"]}
 }
 ```
 
-`breakdown.input` includes cached tokens and `breakdown.output` includes
+`priced_events` and `unpriced_events` count AI-token events only; `total` covers
+both event types. `breakdown.input` includes cached tokens and `breakdown.output` includes
 reasoning tokens. Cached and reasoning counts other than zero are exercised by
 unit tests and seeded database events, not by `/generate`.
 

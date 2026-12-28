@@ -32,8 +32,10 @@ os.environ["MIGRATION_DATABASE_URL"] = ADMIN_URL.replace(
     1,
 )
 
+from app.config import PRICING_VERSION
 from app.db import get_db
 from app.main import app
+from app.pricing import calculate_api_call_cost_microusd
 
 test_engine = create_engine(APP_URL, pool_pre_ping=True)
 TestSessionLocal = sessionmaker(bind=test_engine, autoflush=False, expire_on_commit=False, class_=Session)
@@ -139,9 +141,9 @@ def add_usage(
                         ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens"),
                         tokens,
                     ))
-            if usage_type == "api_call":
-                cost_microusd = 0
-                pricing_version = None
+            if usage_type == "api_call" and cost_microusd is None:
+                cost_microusd = calculate_api_call_cost_microusd(quantity)
+                pricing_version = PRICING_VERSION
             cur.execute(
                 """INSERT INTO usage_events
                    (id,tenant_id,metering_request_id,usage_type,quantity,input_tokens,

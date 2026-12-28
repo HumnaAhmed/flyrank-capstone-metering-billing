@@ -95,16 +95,17 @@ AI-token event. Events recorded before Phase 4 keep `NULL` (unknown), are never
 backfilled or repriced, and are never read as zero.
 For AI-token events, Phase 4 pins integer rates in `app/config.py` in
 micro-USD per million tokens (input 2,000,000, cached input 100,000, output
-10,000,000; version `anthropic-sonnet-5-5-2026-12-22`). Cost is computed with
+10,000,000; version `anthropic-sonnet-5-5-aws-http-api-2026-12-28`). Cost is computed with
 integer arithmetic:
 `round_half_up(((input - cached_input) * uncached_rate + cached_input *
 cached_rate + output * output_rate) / 1,000,000)`. The cached rate must be
 lower than the uncached-input rate. Reasoning is already part of `output`, so
-there is no separate reasoning charge. API-call events have no direct
-provider-cost charge: they are stored with cost 0 and no pricing version, and
-are excluded from `priced_events`. `/usage` cost is the sum of known AI-token
-event costs and is unknown (`null`) when any current-period AI-token event is
-unpriced. No schema change was needed for Phase 4.
+there is no separate reasoning charge.
+`api_call` events cost 1 micro-USD per call and carry the pricing version;
+those written before 2026-12-28 keep cost 0 and no
+version. They are not counted in `priced_events`. `/usage` cost is the sum of
+stored event costs and is unknown (`null`) when any current-period AI-token
+event is unpriced. No schema change was needed.
 
 Index `(tenant_id, usage_type, occurred_at)` supports monthly quota and usage
 queries. Index `(tenant_id, occurred_at)` supports tenant usage history.
