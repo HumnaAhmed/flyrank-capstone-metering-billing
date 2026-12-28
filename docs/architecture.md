@@ -72,8 +72,8 @@ and rollup rows. Treat it as an operator credential.
 Phase 4 cost path: `/generate` computes the event cost with the pure pricing
 calculator inside the same transaction that reserves the idempotency key,
 checks quota and inserts both usage events, so cost, events and the saved
-response commit or roll back together. `/usage` sums stored event costs for the
-current UTC month. Stripe has only been exercised with a mock provider and
+response commit or roll back together. Both events store a cost (API calls 1
+micro-USD each) and `/usage` sums them for the current UTC month. Stripe has only been exercised with a mock provider and
 locally signed events, never real Stripe.
 
 ### API / HTTP layer
@@ -177,7 +177,7 @@ verified Stripe event intake are not tenant data reads; webhook processing
 resolves the subscription to its tenant before applying tenant-scoped updates.
 Database constraints remain authoritative if application code has a bug.
 
-AI-token events are priced in the `/generate` transaction by the pure
+API-call and AI-token events are priced in the `/generate` transaction by the pure
 `app/pricing.py` calculator using integer rates pinned in `app/config.py`.
 Events recorded before Phase 4 keep an unknown (`NULL`) cost and are never
 repriced. `/usage` reports a `null` cost total if any AI-token event in the

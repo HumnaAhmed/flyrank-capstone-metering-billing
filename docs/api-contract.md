@@ -72,15 +72,15 @@ usage and records exactly one `api_call` event and one `ai_token` event.
         "reasoning": 0,
         "total": 30
       },
-      "cost_microusd": 204
+      "cost_microusd": 205
     }
   }
   ```
 
   The simulated counts are fixed at 12 input, 0 cached, 18 output and 0
-  reasoning tokens. `cost_microusd` is the integer micro-USD cost at the pinned
-  rates (`12 x 2,000,000 + 18 x 10,000,000`, divided by 1,000,000, is 204); it
-  is never a float and never `null` for a new request. An idempotent replay
+  reasoning tokens. `cost_microusd` is the integer micro-USD cost of the whole
+  request: 204 for the tokens (`12 x 2,000,000 + 18 x 10,000,000`, divided by
+  1,000,000) plus 1 for the API call. It is never a float and never `null` for a new request. An idempotent replay
   returns the original status and body, so a response saved before Phase 4
   still shows `null`.
 
@@ -141,23 +141,23 @@ row to report against. See `docs/decisions.md`.
     },
     "cost": {
       "unit": "micro_usd",
-      "total": 2448,
-      "known_total": 2448,
+      "total": 2460,
+      "known_total": 2460,
       "priced_events": 12,
       "unpriced_events": 0,
-      "pricing_versions": ["anthropic-sonnet-5-5-2026-12-22"]
+      "pricing_versions": ["anthropic-sonnet-5-5-aws-http-api-2026-12-28"]
     }
   }
   ```
 
   `remaining` is `max(limit - used, 0)`. `breakdown.input` includes cached
   tokens and `breakdown.output` includes reasoning tokens; they are summed over
-  the period's AI-token events. `known_total` is the integer sum of priced
-  AI-token event costs in micro-USD. `total` equals `known_total`, except that
+  the period's AI-token events. `known_total` is the integer sum of stored
+  API-call and AI-token event costs in micro-USD. `total` equals `known_total`, except that
   it is `null` when `unpriced_events > 0` (an event with unknown cost), so
   unknown cost is never shown as zero. A period with no events has `total` 0.
-  `pricing_versions` lists the distinct versions used. API calls cost 0 and are
-  not counted in `priced_events`. Example values are illustrative; all numbers
+  `pricing_versions` lists the distinct versions used. API calls cost 1
+  micro-USD each; `priced_events` and `unpriced_events` count AI-token events only. Example values are illustrative; all numbers
   are integers.
 
 - A current subscription whose price is not the configured Pro price

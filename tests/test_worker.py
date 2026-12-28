@@ -178,7 +178,7 @@ def test_job_rolls_up_exactly_the_closed_month():
     assert jobs.enqueue(MONTH, tenant) == 1
     assert jobs.run_next() is True
 
-    assert rollups() == [(tenant, 1, 37, 19, 2, 18, 4, 200, 1, 1)]
+    assert rollups() == [(tenant, 1, 37, 19, 2, 18, 4, 201, 1, 1)]  # 1 API call + 200
     row = job()
     assert (row["status"], row["attempts"], row["last_error"]) == ("completed", 1, None)
     assert row["completed_at"] is not None and row["lease_token"] is None
@@ -823,7 +823,7 @@ def test_rollups_lists_every_tenant_and_marks_unknown_cost():
     assert set(rows) == {str(priced), str(unpriced)}
     first, second = rows[str(priced)], rows[str(unpriced)]
     assert (first["month"], first["api_calls"], first["ai_tokens"]) == (f"{MONTH:%Y-%m}", 2, 30)
-    assert (first["total_cost_microusd"], first["known_cost_microusd"], first["unpriced_events"]) == (200, 200, 0)
+    assert (first["total_cost_microusd"], first["known_cost_microusd"], first["unpriced_events"]) == (202, 202, 0)
     assert (second["total_cost_microusd"], second["known_cost_microusd"], second["unpriced_events"]) == (None, 50, 1)
     assert first["computed_at"].endswith("Z")
     assert stored_state() == before

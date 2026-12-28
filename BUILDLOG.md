@@ -286,3 +286,25 @@ The project author located the official answer in the capstone's public Q&A
 supplied its contents. Claude Code transcribed it into `EVIDENCE.md` and updated
 the README reference; it did not view the portal itself. No code changed. Real
 Stripe is still unverified, and the API-call price question is still open.
+
+## Non-zero API-call rate (2026-12-28)
+
+- Previous rate: 0 micro-USD per API call. New rate: 1 micro-USD per successful call.
+- Reason: the brief asks for API calls to reach a monthly cost but names no rate,
+  so a published non-zero benchmark was chosen: Amazon API Gateway HTTP API,
+  US East (N. Virginia), first 300 million requests at USD $1.00 per million.
+  Source, read on 2026-12-28: <https://aws.amazon.com/api-gateway/pricing/>.
+  It is an assumption, not a FlyRank rate.
+- Pricing version: `anthropic-sonnet-5-5-2026-12-22` became
+  `anthropic-sonnet-5-5-aws-http-api-2026-12-28`. Token rates are unchanged.
+- History: nothing is repriced. Earlier `api_call` events keep cost 0 and no
+  version, earlier token events keep the old version, and saved idempotent
+  responses replay as they were. No migration was needed.
+- `/generate` now returns the whole request's cost (205, was 204); `/usage` and
+  rollups sum every stored event cost.
+
+Claude Code made the change and the tests; the author chose the rate and the
+benchmark. The first test run failed on test expectations that assumed only token
+events carried a cost (a version constant and a SQL sum); those tests were fixed.
+
+Result: 547 passed, 0 failed, 0 skipped; README demonstrations rerun and matching.

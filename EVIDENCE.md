@@ -27,7 +27,7 @@ previously timing-sensitive webhook test also passed 10 runs in a row.
 | 1 | Exactly one usage event under retries (p4) | VERIFIED NOW |
 | 2 | Usage checked against plan; over limit rejected (p5) | VERIFIED NOW |
 | 3 | 429 / 402 with an explanation (p5) | VERIFIED NOW |
-| 4 | Monthly usage rolls up into a cost per tenant (p5) | VERIFIED NOW (API-call price: see note) |
+| 4 | Monthly usage rolls up into a cost per tenant (p5) | VERIFIED NOW (API-call rate is an assumption: see note) |
 | 5 | Cached, reasoning and output pricing (p5) | VERIFIED NOW (tests) |
 | 6 | Pricing constants pinned, totals proven (p5) | VERIFIED NOW |
 | 7 | Subscription checkout in Stripe test mode (p5) | APPROVED MOCK PATH — REAL STRIPE NOT VERIFIED |
@@ -93,9 +93,12 @@ POST /generate -> 429 {"error":{"code":"quota_exceeded","message":"The monthly A
 - Implementation: `UsageService.current_usage`,
   `MeteringRepository.ai_token_summary`; past months: `app/jobs/`.
 - Tests: `tests/test_phase4.py`: `test_usage_reports_the_cost_and_breakdown`,
-  `test_three_requests_cost_612`, `test_another_tenants_events_never_change_my_cost`,
+  `test_three_requests_cost_615`,
+  `test_events_from_before_the_api_call_rate_keep_their_zero_cost`,
+  `test_several_api_calls_are_each_charged_once`, `test_another_tenants_events_never_change_my_cost`,
   `test_month_boundaries_are_half_open_utc`.
-- Observed (Q2 boundary tenant, then the worker demonstration):
+- Observed (Q2 boundary tenant, then the worker demonstration), before the
+  API-call rate was added:
 
 ```text
 GET /usage -> 200 {... "cost":{"unit":"micro_usd","total":200144,"known_total":200144,"priced_events":2,"unpriced_events":0,"pricing_versions":["anthropic-sonnet-5-5-2026-12-22"]}}
@@ -103,10 +106,12 @@ GET /usage -> 200 {... "cost":{"unit":"micro_usd","total":200144,"known_total":2
 ```
 
   200144 = 199940 (99,970 seeded input tokens) + 204 (the request).
-- **Open clarification (p4: "API calls to a monthly cost").** API calls are
-  counted and priced at **0** micro-USD because the brief names no rate.
-  Unanswered question for FlyRank: "Is zero micro-USD per API call acceptable,
-  or should the author choose a documented nonzero rate?"
+- **API-call rate (p4: "API calls to a monthly cost").** 1 micro-USD per
+  successful call since 2026-12-28, benchmarked against Amazon API Gateway HTTP
+  API ([AWS pricing](https://aws.amazon.com/api-gateway/pricing/); details in README "API-call rate"). It is an
+  implementation assumption, not a FlyRank rate; our question to FlyRank is
+  unanswered. Observed outputs elsewhere in this file that show 204, 612 or
+  200144 were recorded before the change. See "API-call rate" below.
 
 ### 5. "AI token pricing handles cached input tokens, reasoning tokens, and output pricing correctly" (p5)
 
@@ -124,8 +129,10 @@ GET /usage -> 200 {... "cost":{"unit":"micro_usd","total":200144,"known_total":2
 
 - Implementation: `app/config.py`: input 2,000,000, cached input 100,000,
   output 10,000,000 micro-USD per million tokens, version
-  `anthropic-sonnet-5-5-2026-12-22`.
-- Tests: `test_pinned_rates_and_version`, `test_rates_are_not_environment_overridable`,
+  `anthropic-sonnet-5-5-aws-http-api-2026-12-28`;
+  API calls 1 micro-USD each.
+- Tests: `test_pinned_rates_and_version`, `test_an_api_call_costs_one_micro_usd`,
+  `test_one_request_with_cached_tokens_costs_6621_micro_usd`, `test_rates_are_not_environment_overridable`,
   `test_pricing_module_uses_no_floating_point`.
 - Observed (Q2): `12 x 2,000,000 + 18 x 10,000,000 = 204,000,000`, divided by
   1,000,000 = 204, matching `"cost_microusd":204`.
@@ -1078,3 +1085,30 @@ $ python -m app.worker rollups --month 2026-11
     meterflow_app      SELECT * FROM usage_rollups                          denied [42501]
     meterflow_billing  SELECT count(*) FROM usage_events                    denied [42501]
 ```
+
+## API-call rate (2026-12-28)
+
+1 micro-USD per successful API call, version
+`anthropic-sonnet-5-5-aws-http-api-2026-12-28`; token rates unchanged.
+Benchmark: Amazon API Gateway HTTP API, US East (N. Virginia), first 300 million
+requests at USD $1.00 per million, read on 2026-12-28 from
+<https://aws.amazon.com/api-gateway/pricing/>. It is an implementation
+assumption, not a FlyRank rate.
+
+One request with 1,000 input tokens (200 cached) and 500 output tokens:
+`1 + 800 x 2 + 200 x 0.1 + 500 x 10 = 6,621` micro-USD (6,620 before).
+The simulated `/generate` request costs 205 (204 before).
+
+Full suite on a fresh PostgreSQL 18 cluster: **547 passed, 0 failed, 0 skipped**,
+2 deprecation warnings, 379.09 s.
+
+The README demonstrations, run verbatim apart from the password placeholders:
+
+```text
+POST /generate -> 200 {... "cost_microusd":205}
+GET /usage -> 200 {... "cost":{"unit":"micro_usd","total":205,"known_total":205,"priced_events":1, ...}}
+GET /usage -> 200 {... "api_calls":{"used":1000, ...}, "cost":{... "total":201144, ...}}   (boundary tenant)
+{"month": "2026-11", "api_calls": 3, "ai_tokens": 90, ..., "total_cost_microusd": 615, "priced_events": 3, "unpriced_events": 0}
+```
+
+201144 = 199940 (seeded tokens) + 999 (seeded calls) + 205 (the request).

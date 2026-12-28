@@ -59,13 +59,13 @@ documented mock/test-fixture path rather than claiming live integration.
 
 | Decision | Choice | Reason |
 |---|---|---|
-| Pricing reference | Claude Sonnet 5.5 standard API list prices: input $2, cache read $0.10, output $10 per MTok; version `anthropic-sonnet-5-5-2026-12-22` | A real, dated, citable price list for a simulated model. |
+| Pricing reference | Claude Sonnet 5.5 standard API list prices: input $2, cache read $0.10, output $10 per MTok; version `anthropic-sonnet-5-5-2026-12-22`, superseded by `anthropic-sonnet-5-5-aws-http-api-2026-12-28` (same token rates) | A real, dated, citable price list for a simulated model. |
 | Where rates live | Frozen integer constants in `app/config.py`, not environment variables | A deployment cannot silently change what a stored cost means. |
 | Money type | Integer micro-USD per million tokens; round half up with integer arithmetic | No float anywhere on the money path. |
 | Rounding | Once per event; month total is the sum of stored costs | Auditable; may differ by a few micro-USD from rounding a month once. |
 | Reasoning tokens | Part of output, validated, never a separate charge | Prevents double counting. |
-| API calls | Metered for quota, cost 0 | No API-call price was specified. |
+| API calls | 1 micro-USD per successful call (2026-12-28; earlier 0), version `anthropic-sonnet-5-5-aws-http-api-2026-12-28` | The brief names no rate. Benchmark: Amazon API Gateway HTTP API, US East (N. Virginia), first 300 million requests at USD $1.00 per million, read on 2026-12-28 from <https://aws.amazon.com/api-gateway/pricing/>. Flat rate only; an assumption, not a FlyRank rate (see README "API-call rate"). Earlier events keep cost 0. |
 | Unknown cost | Historical `NULL` stays `NULL`; `total` is `null` if any event is unpriced, with `known_total` beside it | Unknown is never silently zero; no backfill or repricing. |
-| Simulated tokens | Fixed 12/0/18/0 (204 micro-USD); cached and reasoning priced via unit tests and seeded events | Keeps the Phase 2 quota behaviour (30 tokens). |
+| Simulated tokens | Fixed 12/0/18/0 (204 micro-USD, plus 1 for the call); cached and reasoning priced via unit tests and seeded events | Keeps the Phase 2 quota behaviour (30 tokens). |
 | Migration | None | Existing columns and grants already support the fields. |
-| Phase 2 test changed | `test_successful_generate_creates_exactly_two_usage_events` now expects 204 instead of `null` | Phase 4 deliberately supersedes "cost unknown until pricing". |
+| Phase 2 test changed | `test_successful_generate_creates_exactly_two_usage_events` expected 204 instead of `null` (205 since the API-call rate) | Phase 4 deliberately supersedes "cost unknown until pricing". |

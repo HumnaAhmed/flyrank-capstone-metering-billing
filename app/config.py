@@ -9,7 +9,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # input $2 / MTok, cache reads $0.10 / MTok, output $10 / MTok. Thinking tokens
 # are billed as output tokens (same source family, "Thinking pricing").
 # The simulated model is priced at these list rates; no provider is called.
-PRICING_VERSION = "anthropic-sonnet-5-5-2026-12-22"
+#
+# API calls: a flat rate per successful call, benchmarked against the first-tier
+# request price of Amazon API Gateway HTTP API ($1.00 per million requests),
+# https://aws.amazon.com/api-gateway/pricing/ read on 2026-12-28. This is an
+# implementation assumption, not a rate set by FlyRank.
+#
+# The version covers both. Events keep the cost and version stored when they
+# were written; change the version whenever any rate changes.
+PRICING_VERSION = "anthropic-sonnet-5-5-aws-http-api-2026-12-28"
+API_CALL_RATE_MICRO_USD = 1
 INPUT_RATE_MICROUSD_PER_MTOK = 2_000_000
 CACHED_INPUT_RATE_MICROUSD_PER_MTOK = 100_000
 OUTPUT_RATE_MICROUSD_PER_MTOK = 10_000_000

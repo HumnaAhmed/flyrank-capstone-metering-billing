@@ -14,7 +14,7 @@ from app.pricing import calculate_cost_microusd as cost
 
 
 def test_pinned_rates_and_version():
-    assert config.PRICING_VERSION == "anthropic-sonnet-5-5-2026-12-22"
+    assert config.PRICING_VERSION == "anthropic-sonnet-5-5-aws-http-api-2026-12-28"
     assert config.INPUT_RATE_MICROUSD_PER_MTOK == 2_000_000
     assert config.CACHED_INPUT_RATE_MICROUSD_PER_MTOK == 100_000
     assert config.OUTPUT_RATE_MICROUSD_PER_MTOK == 10_000_000
@@ -114,3 +114,20 @@ def test_pricing_module_uses_no_floating_point():
         assert not (isinstance(node, ast.Constant) and isinstance(node.value, float))
         assert not (isinstance(node, ast.Name) and node.id in {"float", "round", "Decimal"})
         assert not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div))
+
+
+def test_an_api_call_costs_one_micro_usd():
+    assert config.API_CALL_RATE_MICRO_USD == 1
+    assert [pricing.calculate_api_call_cost_microusd(n) for n in (0, 1, 7, 1_000)] == [0, 1, 7, 1_000]
+    assert type(pricing.calculate_api_call_cost_microusd(1)) is int
+
+
+@pytest.mark.parametrize("calls", [-1, 1.0, True, None])
+def test_invalid_api_call_counts_are_rejected(calls):
+    with pytest.raises(ValueError):
+        pricing.calculate_api_call_cost_microusd(calls)
+
+
+def test_one_request_with_cached_tokens_costs_6621_micro_usd():
+    # 1 (API call) + 800 x 2 (uncached) + 200 x 0.1 (cached) + 500 x 10 (output)
+    assert pricing.calculate_api_call_cost_microusd(1) + cost(1_000, 200, 500, 0) == 6_621

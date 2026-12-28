@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from conftest import ADMIN_URL, APP_URL, add_usage, auth, provision_tenant
 
+from app.config import PRICING_VERSION
 from app.main import app
 
 
@@ -43,11 +44,11 @@ def test_successful_generate_creates_exactly_two_usage_events(client):
     assert response.status_code == 200
     assert response.json()["usage"]["api_calls"] == 1
     # Phase 4 supersedes the Phase 2 "unknown cost" here: 12 input and 18
-    # output tokens at the pinned rates cost exactly 204 micro-USD.
-    assert response.json()["usage"]["cost_microusd"] == 204
+    # output tokens at the pinned rates cost 204 micro-USD, plus 1 for the API call.
+    assert response.json()["usage"]["cost_microusd"] == 205
     assert event_counts(tenant_id) == (1, 1)
     usage = client.get("/usage", headers=auth(raw_key))
-    assert usage.json()["cost"]["total"] == 204
+    assert usage.json()["cost"]["total"] == 205
 
 
 def test_duplicate_replays_original_saved_response(client):
@@ -316,7 +317,7 @@ def test_seeded_unknown_ai_token_cost_remains_null(client):
                 (tenant_id,),
             )
             rows = {usage_type: (cost, version) for usage_type, cost, version in cur.fetchall()}
-    assert rows["api_call"] == (0, None)
+    assert rows["api_call"] == (1, PRICING_VERSION)
     assert rows["ai_token"] == (None, None)
 
     usage = client.get("/usage", headers=auth(raw_key))
