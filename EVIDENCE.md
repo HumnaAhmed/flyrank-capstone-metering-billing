@@ -108,9 +108,9 @@ GET /usage -> 200 {... "cost":{"unit":"micro_usd","total":200144,"known_total":2
   200144 = 199940 (99,970 seeded input tokens) + 204 (the request).
 - **API-call rate (p4: "API calls to a monthly cost").** 1 micro-USD per
   successful call since 2026-12-28, benchmarked against Amazon API Gateway HTTP
-  API ([AWS pricing](https://aws.amazon.com/api-gateway/pricing/); details in README "API-call rate"). It is an
-  implementation assumption, not a FlyRank rate; our question to FlyRank is
-  unanswered. Observed outputs elsewhere in this file that show 204, 612 or
+  API ([AWS pricing](https://aws.amazon.com/api-gateway/pricing/); details in README "API-call pricing assumption"). It is an
+  implementation assumption, not a FlyRank rate; no FlyRank answer about it has
+  been recorded. Observed outputs elsewhere in this file that show 204, 612 or
   200144 were recorded before the change. See "API-call rate" below.
 
 ### 5. "AI token pricing handles cached input tokens, reasoning tokens, and output pricing correctly" (p5)
@@ -1112,3 +1112,19 @@ GET /usage -> 200 {... "api_calls":{"used":1000, ...}, "cost":{... "total":20114
 ```
 
 201144 = 199940 (seeded tokens) + 999 (seeded calls) + 205 (the request).
+
+Where the behaviour lives and which tests cover it:
+
+| Behaviour | Source | Tests |
+|---|---|---|
+| Rates and version | `app/config.py`, `app/pricing.py` | `test_pinned_rates_and_version`, `test_an_api_call_costs_one_micro_usd` |
+| Cost and version stored per event | `MeteringService.generate`, `add_usage_event` | `test_generate_stores_and_returns_205_micro_usd` |
+| `/usage` and rollup sum stored costs | `ai_token_summary`, `upsert_usage_rollup` | `test_mixed_pricing_versions_are_listed`, `test_events_from_before_the_api_call_rate_keep_their_zero_cost`, `test_rollups_lists_every_tenant_and_marks_unknown_cost` |
+| Replay returns the saved response | `MeteringService.generate` | `test_replay_returns_the_saved_cost_and_adds_no_event` |
+| Rejected or rolled back: no events | same | `test_refused_requests_record_no_cost`, `test_a_pricing_failure_stores_nothing_and_the_key_can_be_retried` |
+| Application role cannot rewrite costs | migration grants | `test_application_role_cannot_rewrite_a_cost` |
+
+Run on 2026-12-28 for this check: `test_pricing.py`, `test_phase2.py`,
+`test_phase4.py` and `test_worker.py`, 165 passed; `test_phase3.py -k
+"unsupported or past_due"`, 20 passed. A rate change at run time was checked
+with a temporary test (see `docs/decisions.md`).

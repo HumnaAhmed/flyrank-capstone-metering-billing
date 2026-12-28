@@ -64,8 +64,41 @@ documented mock/test-fixture path rather than claiming live integration.
 | Money type | Integer micro-USD per million tokens; round half up with integer arithmetic | No float anywhere on the money path. |
 | Rounding | Once per event; month total is the sum of stored costs | Auditable; may differ by a few micro-USD from rounding a month once. |
 | Reasoning tokens | Part of output, validated, never a separate charge | Prevents double counting. |
-| API calls | 1 micro-USD per successful call (2026-12-28; earlier 0), version `anthropic-sonnet-5-5-aws-http-api-2026-12-28` | The brief names no rate. Benchmark: Amazon API Gateway HTTP API, US East (N. Virginia), first 300 million requests at USD $1.00 per million, read on 2026-12-28 from <https://aws.amazon.com/api-gateway/pricing/>. Flat rate only; an assumption, not a FlyRank rate (see README "API-call rate"). Earlier events keep cost 0. |
+| API calls | 1 micro-USD per successful call (2026-12-28; earlier 0), version `anthropic-sonnet-5-5-aws-http-api-2026-12-28` | The brief names no rate. Benchmark: Amazon API Gateway HTTP API, US East (N. Virginia), first 300 million requests at USD $1.00 per million, read on 2026-12-28 from <https://aws.amazon.com/api-gateway/pricing/>. Flat rate only; an assumption, not a FlyRank rate (see README "API-call pricing assumption"). Earlier events keep cost 0. |
 | Unknown cost | Historical `NULL` stays `NULL`; `total` is `null` if any event is unpriced, with `known_total` beside it | Unknown is never silently zero; no backfill or repricing. |
 | Simulated tokens | Fixed 12/0/18/0 (204 micro-USD, plus 1 for the call); cached and reasoning priced via unit tests and seeded events | Keeps the Phase 2 quota behaviour (30 tokens). |
 | Migration | None | Existing columns and grants already support the fields. |
 | Phase 2 test changed | `test_successful_generate_creates_exactly_two_usage_events` expected 204 instead of `null` (205 since the API-call rate) | Phase 4 deliberately supersedes "cost unknown until pricing". |
+
+## API-call pricing: history and rate changes
+
+- **Writing.** `MeteringService.generate` (`app/services.py`) stores one
+  `api_call` and one `ai_token` event, each with its cost and the same
+  `PRICING_VERSION`, and saves the response, all in one transaction. If it rolls
+  back, nothing is kept. If the HTTP response is lost after the commit, the
+  events stand, and a retry with the same key returns the saved response.
+- **Reading.** `ai_token_summary` (`app/repositories.py`) and
+  `upsert_usage_rollup` (`app/jobs/repository.py`) sum the stored
+  `cost_microusd`. Neither reads a rate.
+- **Older rows.** `api_call` events written before 2026-12-28 have cost `0` and
+  no version. AI-token events from before Phase 4 have `NULL` cost and version,
+  and make `/usage` report a `null` total for their month. No migration, startup
+  step or worker job rewrites either.
+- **What protects stored costs.** The application's database roles have no
+  `UPDATE` or `DELETE` grant on `usage_events`. This is not full immutability:
+  the database owner can change rows, and there is no trigger. Saved responses
+  are in `metering_requests`.
+- **Rollups.** A completed rollup is not recomputed. If an owner deletes its job
+  row and queues the month again, it re-sums the stored event costs. Rollups do
+  not store pricing versions.
+- **Changing a rate.** Edit the constant (a positive integer) in
+  `app/config.py`, change `PRICING_VERSION` by hand, update the tests and
+  documented totals that pin the old values, and restart the API. No migration
+  or cache clearing is needed; saved responses keep the old amounts on purpose.
+  The version is a provenance label: nothing derives it, forces it to change, or
+  maps it back to rates.
+- **Checked on 2026-12-28** with a temporary test, not committed, that changed
+  the API-call rate from 1 to 2 and the version at run time: the old request's
+  replay still returned 205, a new request cost 206, the month totalled 411, and
+  the rollup was 411 both when first computed and when recomputed. No committed
+  test changes a rate at run time.

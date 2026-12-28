@@ -75,8 +75,8 @@ non-usable states block billable actions with HTTP 402.
 | `cached_input_tokens` | `BIGINT` | Nullable; subset of input |
 | `output_tokens` | `BIGINT` | Nullable; includes reasoning |
 | `reasoning_tokens` | `BIGINT` | Nullable; subset of output |
-| `cost_microusd` | `BIGINT` | Nullable until pinned pricing exists; otherwise nonnegative integer |
-| `pricing_version` | `VARCHAR(80)` | Nullable until pinned pricing config exists |
+| `cost_microusd` | `BIGINT` | Nullable (`NULL` = unpriced, pre-Phase 4); otherwise nonnegative integer |
+| `pricing_version` | `VARCHAR(80)` | Nullable (pre-Phase 4 rows and `api_call` rows from before 2026-12-28) |
 | `occurred_at` | `TIMESTAMPTZ` | Not null; UTC time used for monthly aggregation |
 | `created_at` | `TIMESTAMPTZ` | Not null; UTC insertion time |
 
@@ -109,7 +109,8 @@ event is unpriced. No schema change was needed.
 
 Index `(tenant_id, usage_type, occurred_at)` supports monthly quota and usage
 queries. Index `(tenant_id, occurred_at)` supports tenant usage history.
-Events are append-only for normal application roles; corrections should be
+Events are append-only for the application's database roles (no `UPDATE` or
+`DELETE` grant). The database owner can still change them; corrections should be
 audited, not silently rewritten.
 
 ## Supporting entities
