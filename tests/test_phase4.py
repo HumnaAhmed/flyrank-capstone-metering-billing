@@ -88,7 +88,7 @@ def test_generate_stores_and_returns_205_micro_usd(client):
     }
     rows = {row[0]: row for row in events(tenant_id)}
     assert rows["ai_token"][1:] == (30, 12, 0, 18, 0, 204, VERSION)
-    # API calls stay metered but carry no monetary cost and no pricing version.
+    # The API-call event carries the configured API-call cost and pricing version.
     assert rows["api_call"][1:] == (1, None, None, None, None, 1, VERSION)
 
 
