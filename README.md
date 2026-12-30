@@ -550,41 +550,45 @@ ai_token cost_microusd = round_half_up(
   by 1,000,000 is exactly **204 micro-USD**. With the API call, one request costs
   **205 micro-USD** ($0.000205), which is what `/generate` returns. No AI
   provider is called; the rates only price the simulated tokens.
-- **API calls** cost **1 micro-USD** per successful call
-  (`API_CALL_RATE_MICRO_USD`, see below). Replays, failed requests and quota or
-  subscription rejections record no usage, so they cost nothing.
+- **API calls** cost **1 micro-USD** per successful `/generate`
+  (`API_CALL_RATE_MICRO_USD`, see below). Rejected requests, idempotent replays
+  and rolled-back transactions record no new usage events.
 - Each event is rounded once and stored; a month's total is the sum of stored
   event costs, so it can differ by a few micro-USD from rounding the whole month
-  once. Changing the rates affects only new events: every event keeps the cost
-  and `pricing_version` stored when it was written, and history is never repriced
-  or backfilled. `api_call` events written before the rate existed keep cost `0`
-  and no version, so a month spanning the change mixes both. Older rates are not
-  kept as a table in the code; the stored events are the record.
+  once.
 - **Unknown is not zero.** Events recorded before pricing existed keep a `NULL`
   cost. If any event this month is unpriced, `cost.total` is `null` and
   `known_total` still shows the priced part. A month with no events costs `0`.
 
-### API-call rate
+### API-call pricing assumption
 
-The capstone requirements specify versioned API-call and token pricing constants
-but do not prescribe a fixed API-call rate. MeterFlow adopts a flat API-call rate
-of 1 micro-USD per successful API call, benchmarked against the published
-first-tier request price of Amazon AWS API Gateway HTTP API (USD $1.00 per
-million requests; <https://aws.amazon.com/api-gateway/pricing/>). The benchmark was retrieved on December 28, 2026.
-MeterFlow uses a simplified flat rate and does not reproduce AWS volume
-discounts, payload-based metering, data-transfer charges, or additional
-infrastructure charges. MeterFlow is not represented as deployed on AWS. The rate
-is a market-benchmarked implementation assumption, not an official
-FlyRank-prescribed rate.
+The brief asks for API calls to be turned into a monthly cost, with pricing
+constants pinned in config (p. 4), but names no rate. MeterFlow therefore uses a
+developer-selected rate of **1 micro-USD per successful API-call usage event**
+($0.000001, or $1.00 per million calls) as an implementation assumption. An "API
+call" here is a successful `POST /generate`; other requests are not metered.
 
-- Figure checked: US East (N. Virginia), first 300 million requests per month,
-  $1.00 per million ($0.90 above that). $1.00 / 1,000,000 = 1 micro-USD.
-- It is non-zero so that metered API calls appear in the monthly cost, as the
-  brief's "API calls to a monthly cost" asks.
-- Our question to FlyRank about the rate is unanswered. A different whole
-  micro-USD rate means changing `API_CALL_RATE_MICRO_USD` and `PRICING_VERSION`
-  in `app/config.py` (and the expected totals). A rate below 1 micro-USD per
-  call would need a different unit.
+The rate is benchmarked against the first-tier request price of Amazon API
+Gateway HTTP APIs in US East (N. Virginia): USD $1.00 per million for the first
+300 million requests a month, $0.90 above that
+([AWS pricing](https://aws.amazon.com/api-gateway/pricing/), read on
+2026-12-28). It is not a FlyRank, Stripe or Anthropic rate, and no FlyRank answer
+about it has been recorded. It is a flat rate: AWS volume tiers, 512 KB payload
+metering, data transfer, compute, storage and operating costs are not modelled,
+and MeterFlow is not deployed on AWS.
+
+**History.** Each usage event stores its cost and pricing-version string when it
+is written. `GET /usage` and the monthly rollup add up those stored costs; they
+do not apply current rates to past quantities, so one month can hold events from
+more than one version. A replay with the same idempotency key returns the saved
+response and adds no events. `api_call` events written before this rate keep cost
+`0` with no version.
+
+**Changing a rate.** A developer edits the constant in `app/config.py` and, by
+hand, `PRICING_VERSION`; no migration is needed. New events use the new values
+and existing events are not repriced. Nothing enforces that the two change
+together, and there is no registry of older rates. Details are in the
+[decision record](docs/decisions.md#api-call-pricing-history-and-rate-changes).
 
 `GET /usage` reports, for the current UTC month (`[start, end)` on
 `occurred_at`):

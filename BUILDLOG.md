@@ -308,3 +308,12 @@ benchmark. The first test run failed on test expectations that assumed only toke
 events carried a cost (a version constant and a SQL sum); those tests were fixed.
 
 Result: 547 passed, 0 failed, 0 skipped; README demonstrations rerun and matching.
+
+## Pricing documentation check (2026-12-28)
+
+Claude Code traced event writing, replay, `/usage`, rollups and database grants,
+and aligned the documents. Two statements it had written earlier were wrong: the
+brief asks for constants "pinned in config", not "versioned", and nothing records
+that a question about the API-call rate was sent to FlyRank. Both are corrected.
+Only documentation changed. Targeted tests: 165 passed, plus 20 selected Phase 3
+tests; the full suite was not rerun. Real Stripe was not tested.
